@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd -- "$(dirname -- "$0")"
+if [ ! -c /dev/fuse ] || [ ! -w /dev/fuse ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+export EX6_LAUNCHER="$PWD/start"
+exec ./EX6.AppImage "$@"

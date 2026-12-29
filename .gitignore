@@ -1,0 +1,14 @@
+/target/
+/ui/*.moc
+/aic-render
+/UsbDisplay*.deb
+/.fetch-*
+/.build-*
+*.log
+/driver/*.o
+/driver/*.ko
+/driver/*.mod*
+/driver/.*.cmd
+/driver/Module.symvers
+/driver/modules.order
+/dist/*/*.AppImage

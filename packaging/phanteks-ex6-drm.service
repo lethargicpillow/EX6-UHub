@@ -1,0 +1,14 @@
+[Unit]
+Description=Phanteks EX6 Max LCD10-HD DRM module
+ConditionPathExists=/usr/local/lib/phanteks-ex6/%v/aic_drm_ud.ko
+ConditionPathExists=!/sys/module/aic_drm_ud
+After=systemd-modules-load.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/insmod /usr/local/lib/phanteks-ex6/%v/aic_drm_ud.ko ex6_port=@PORT@
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

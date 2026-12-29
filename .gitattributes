@@ -1,0 +1,10 @@
+* text=auto eol=lf
+/ex6 binary
+/ex6-ui binary
+/ex6-monitor binary
+*.bin binary
+*.ko binary
+*.png binary
+*.AppImage binary
+*.tar.gz binary
+/dist/*/parts/* binary

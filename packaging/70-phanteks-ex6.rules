@@ -1,0 +1,4 @@
+# Optional access for the local foreground session only.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="0003:1F3A:6504.*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="0003:0416:737F.*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="0003:33C3:0E05.*", TAG+="uaccess"

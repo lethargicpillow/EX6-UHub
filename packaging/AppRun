@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd -- "$APPDIR"
+export EX6_APPIMAGE="$APPIMAGE"
+case "${1:-}" in
+    --install) shift; exec ./install.sh "$@";;
+    --restore) exec ./ex6-monitor restore;;
+    --scan) exec ./ex6 scan;;
+    --version) exec ./ex6 --version;;
+    --check) sha256sum --quiet -c SHA256SUMS; exec ./ex6 --version;;
+esac
+export LD_LIBRARY_PATH="$APPDIR/lib"
+export QT_PLUGIN_PATH="$APPDIR/plugins" QML_IMPORT_PATH="$APPDIR/qml" QML2_IMPORT_PATH="$APPDIR/qml"
+export QT_QUICK_CONTROLS_STYLE=Basic
+unset QT_QPA_PLATFORMTHEME
+if [ "${XDG_SESSION_TYPE:-}" = wayland ] && [ -z "${QT_QPA_PLATFORM:-}" ]; then export QT_QPA_PLATFORM=wayland; fi
+exec ./ex6-ui "$@"

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Fetch only the official amd64 payload. Never run its package hooks.
+set -euo pipefail
+export PATH=/usr/bin:/bin
+umask 077
+cd -- "$(dirname -- "$0")"
+(( EUID != 0 )) || { echo 'Запусти без sudo.' >&2; exit 1; }
+deb=UsbDisplay_Linux_1.5.2_amd64_20261027.deb
+rev=eb233ced43e6abe3509051621464174a047f3543
+blob=5471819156aefb7186456e536fcf4092f698d4ca
+path=release_package/20251217/Linux/$deb
+pkg_sum=310c3c56ffb54b4656760ce0cc050d6bde29f7f6605c922f4b24f71fce62e88b
+render_sum=9b03bd02680bd5d11eef5b4c2f97291dcf3e12c855d5c4d801fd9b008b616357
+verify() { [[ -f $1 && ! -L $1 ]] && [[ $(sha256sum -- "$1" | cut -d' ' -f1) == "$2" ]]; }
+if verify ./aic-render "$render_sum"; then chmod 700 ./aic-render; echo 'aic-render 1.5.2 · SHA-256 OK'; exit 0; fi
+tmp=$(mktemp -d ./.fetch-XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+pkg=$tmp/vendor.deb
+for src in "./$deb" "../$deb" "$HOME/Downloads/$deb"; do
+    if verify "$src" "$pkg_sum"; then cp -- "$src" "$pkg"; break; fi
+done
+fetch() { curl -q --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 8 --max-time 60 --max-filesize 5000000 "$1" -o "$2"; }
+if ! verify "$pkg" "$pkg_sum"; then
+    echo 'Загружаю официальный UsbDisplay 1.5.2 с Gitee, около 1,7 МБ. Установка DEB не выполняется.'
+    if command -v jq >/dev/null && fetch "https://gitee.com/api/v5/repos/artinchip/d215/git/blobs/$blob" "$tmp/blob"; then
+        jq -re '.content' "$tmp/blob" | base64 -d > "$pkg" || true
+    fi
+    for ref in "$rev" master; do
+        if verify "$pkg" "$pkg_sum"; then break; fi
+        fetch "https://gitee.com/artinchip/d215/raw/$ref/$path" "$pkg" || true
+    done
+fi
+verify "$pkg" "$pkg_sum" || { echo "Не получен проверенный $deb. Панель не тронута. См. README.md." >&2; exit 1; }
+dpkg-deb --fsys-tarfile "$pkg" | tar -xOf - ./usr/bin/aic-render > "$tmp/renderer"
+verify "$tmp/renderer" "$render_sum" || { echo 'SHA-256 рендера не совпал.' >&2; exit 1; }
+chmod 700 "$tmp/renderer"
+mv -fT -- "$tmp/renderer" ./aic-render
+echo 'aic-render 1.5.2 · SHA-256 OK'

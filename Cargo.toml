@@ -1,0 +1,11 @@
+[package]
+name = "ex6"
+version = "0.6.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Native Linux LCD10-HD dashboard for the Phanteks EX6 Max"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

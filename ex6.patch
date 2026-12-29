@@ -1,0 +1,93 @@
+--- a/aic_drm_ud_drv.c
++++ b/aic_drm_ud_drv.c
+@@ -311,12 +311,25 @@
+ 	return ud;
+ }
+ 
++/* EX6 Native 2026-12-28: limit the lab session to one LCD port. */
++static char *ex6_port;
++module_param(ex6_port, charp, 0444);
++MODULE_PARM_DESC(ex6_port, "Exact USB port name of the LCD10-HD");
++
+ static int aic_ud_usb_probe(struct usb_interface *interface,
+ 			    const struct usb_device_id *id)
+ {
+ 	struct aic_ud_dev *ud = NULL;
+ 	int ret = 0;
+ 
++	struct usb_device *lcd = interface_to_usbdev(interface);
++
++	if (!ex6_port || strcmp(dev_name(&lcd->dev), ex6_port) ||
++	    interface->cur_altsetting->desc.bInterfaceNumber != 0 ||
++	    !lcd->product || strcmp(lcd->product, "LCD10-HD") ||
++	    le16_to_cpu(lcd->descriptor.bcdDevice) != 0x0200)
++		return -ENODEV;
++
+ 	ud = aic_ud_drv_create(interface);
+ 	if (IS_ERR(ud))
+ 		return PTR_ERR(ud);
+@@ -355,9 +368,6 @@
+ }
+ 
+ static const struct usb_device_id id_table[] = {
+-	{ USB_DEVICE_AND_INTERFACE_INFO(0x33C3, 0x0E01, USB_CLASS_VENDOR_SPEC, 0, 0) },
+-	{ USB_DEVICE_AND_INTERFACE_INFO(0x33C3, 0x0E02, USB_CLASS_VENDOR_SPEC, 0, 0) },
+-	{ USB_DEVICE_AND_INTERFACE_INFO(0x33C3, 0x0E04, USB_CLASS_VENDOR_SPEC, 0, 0) },
+ 	{ USB_DEVICE_AND_INTERFACE_INFO(0x33C3, 0x0E05, USB_CLASS_VENDOR_SPEC, 0, 0) },
+ 	{},
+ };
+@@ -377,4 +387,5 @@
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+ MODULE_IMPORT_NS(DMA_BUF);
+ #endif
++MODULE_DESCRIPTION("ArtInChip USB display, EX6 Native port filter and submission statistics");
+ MODULE_LICENSE("GPL");
+--- a/aic_drm_ud_connector.c
++++ b/aic_drm_ud_connector.c
+@@ -63,6 +63,22 @@
+ 		return 0;
+ }
+ 
++/* EX6 Native 2026-12-28: read-only aggregate USB submission counters.
++ * A submission is neither a USB completion nor a panel refresh. */
++#include <linux/moduleparam.h>
++static atomic64_t ex6_submitted = ATOMIC64_INIT(0);
++static atomic64_t ex6_bytes = ATOMIC64_INIT(0);
++static atomic64_t ex6_failed = ATOMIC64_INIT(0);
++static int ex6_count_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%lld\n",
++			 (long long)atomic64_read(kp->arg));
++}
++static const struct kernel_param_ops ex6_count_ops = { .get = ex6_count_get };
++module_param_cb(submitted, &ex6_count_ops, &ex6_submitted, 0444);
++module_param_cb(payload_bytes, &ex6_count_ops, &ex6_bytes, 0444);
++module_param_cb(failed, &ex6_count_ops, &ex6_failed, 0444);
++
+ /* Transfer one frame data */
+ int aic_ud_send_frame(struct aic_ud_dev *ud, void *buf, u32 size)
+ {
+@@ -70,16 +86,21 @@
+ 
+ 	/* Transfer the whole FrameBuffer */
+ 	if (aic_ud_send_frame_head(ud, size))
+-		return -1;
++		goto failed;
+ 
+ 	for (pos = 0; pos < size; pos += MAX_TRANSFER) {
+ 		int len = min_t(int, MAX_TRANSFER, size - pos);
+ 
+ 		if (aic_ud_transfer(ud, (char *)buf, pos, len))
+-			return -1;
++			goto failed;
+ 	}
+ 
++	atomic64_add(size, &ex6_bytes);
++	atomic64_inc(&ex6_submitted);
+ 	return 0;
++failed:
++	atomic64_inc(&ex6_failed);
++	return -1;
+ }
+ 
+ static int aic_ud_get_edid_block(void *data, u8 *buf, unsigned int block,
