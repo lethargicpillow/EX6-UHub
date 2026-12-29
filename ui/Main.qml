@@ -27,7 +27,7 @@ ApplicationWindow {
     readonly property color sub: "#a6b5c0"
     readonly property color edge: "#334049"
     property int tab: 0
-    property string status: "Выбери режим экрана или открой настройки хаба"
+    property string status: "Ready"
     property string phase: ""
     property string rate: ""
     property bool pending: false
@@ -36,28 +36,27 @@ ApplicationWindow {
     property bool resumeWidgets: false
     property bool sending: false
     property bool reconnect: false
-    property bool sdk: false
     property var readings: []
     property string rpm: "—"
     property string pwm: "—"
     property string upstream: "—"
     property int slot: 0
     property var bank: [null,null,null,null,null]
-    readonly property var names: ["Основной","Игры","Ночь","Работа","Свой"]
+    readonly property var names: ["Default","Gaming","Night","Work","Custom"]
     readonly property var source: ["cpu","gpu","load","cpu-load","ram","fan1","fan2","fan3","fan4","fan5","fan6","fan7"]
-    readonly property var labels: ["CPU · температура","GPU · температура","GPU · загрузка","CPU · загрузка","Оперативная память","Вентилятор 1","Вентилятор 2","Вентилятор 3","Вентилятор 4","Вентилятор 5","Вентилятор 6","Вентилятор 7"]
+    readonly property var labels:["CPU temperature","GPU temperature","GPU load","CPU load","Memory"].concat([1,2,3,4,5,6,7].map(n=>shortName("fan"+n,"Board FAN "+n)))
     readonly property var curves: [[0,20,50,25,75,50,90,100,100,100],[0,30,50,40,70,60,90,100,100,100],[0,60,50,60,75,75,90,100,100,100]]
-    readonly property var presetNames: ["Океан","Лава","Аврора","Север","Сакура","Закат","Лес","Синтвейв"]
+    readonly property var presetNames: ["Ocean","Lava","Aurora","Arctic","Sakura","Sunset","Forest","Synthwave"]
     readonly property var presets: ["041031,102986,0669F4,00DDF0,4AFFBF,00A7AF,1642AA,0A1945","34101C,780512,CE2406,FF5708,FFBA29,FFE2A0,FF8210,B32300","4505B5,D017D4,FF3270,FF9233,642CFF","E0F6FF,71BAFF,1755CC","FFE4EF,FF99AE,FC5698,B32D88","FF3520,FF7611,FECA45,F72F88,8715D5","063A30,118968,3AF79B,C9FF93","11004A,6501F2,ED00F1,00EFFF"]
     readonly property var zoneKeys: ["fans","top","middle","bottom"]
-    readonly property var zoneNames: ["Вентиляторы","Верхняя полоса","Центральная","Нижняя полоса"]
-    readonly property var effects: ["Постоянный","Радуга","Дыхание","Волна","Два цвета","Переход","Метеор","От платы","Выкл."]
-    readonly property var inputs: ["CPU","GPU","Максимум CPU и GPU","PWM от платы"]
-    readonly property var fanModes: ["Тихий","Баланс","Производительность","Свой"]
+    readonly property var zoneNames: ["Fans","Top strip","Middle strip","Bottom strip"]
+    readonly property var effects: ["Solid","Rainbow","Breathing","Wave","Two-tone","Fade","Meteor","Motherboard","Off"]
+    readonly property var inputs: ["CPU","GPU","Higher of CPU and GPU","Motherboard PWM"]
+    readonly property var fanModes: ["Quiet","Balanced","Performance","Custom"]
     function clone(o){return JSON.parse(JSON.stringify(o))}
     function fresh(){
         let z={mode:3,pal:0,a:"24D6C1",b:"8369FF",speed:2,dir:1,level:70}
-        return {count:3,ids:[0,2,1,3,4,0,1,2],colors:["2DD9C5","7CA6FF","FFAB62","EB86BB","A995FF","FF7183","67E8F9","FCD34D"],bg:"09141C",img:"",light:70,zones:[clone(z),clone(z),clone(z),clone(z)],sync:true,src:2,mode:1,curve:curves[1].slice(),sdkLevel:70}
+        return {count:3,ids:[0,2,1,3,4,0,1,2],colors:["2DD9C5","7CA6FF","FFAB62","EB86BB","A995FF","FF7183","67E8F9","FCD34D"],bg:"09141C",img:"",light:70,zones:[clone(z),clone(z),clone(z),clone(z)],sync:true,src:2,mode:1,curve:curves[1].slice()}
     }
     property var cfg: fresh()
     property int zone: 0
@@ -69,29 +68,122 @@ ApplicationWindow {
     function changeZ(k,v){let a=clone(cfg.zones);a[cfg.sync?0:zone][k]=v;change("zones",a)}
     function swap(k,i,v){let a=cfg[k].slice();a[i]=v;change(k,a)}
     function val(i,suffix){let t=readings[i]; return t===undefined||t==="-"?"—":t+suffix}
-    function stat(i){return val(i<5?i:i+1,i<2?"°":i<4?"%":i===4?" ГБ":"")}
+    function stat(i){return val(i<5?i:i+1,i<2?"°":i<4?"%":i===4?" GiB":"")}
     function save(){
         let x=bank.slice(); x[slot]=clone(cfg)
-        if(desktop.save(JSON.stringify({slot:slot,bank:x}))){bank=x;status="Профиль «"+names[slot]+"» сохранён"}else status="Ошибка сохранения профиля"
+        if(desktop.save(JSON.stringify({slot:slot,bank:x}))){bank=x;status="Profile “"+names[slot]+"” saved"}else status="Could not save profile"
     }
     function loadSlot(i){
         slot=i;cfg=bank[i]?clone(bank[i]):fresh()
-        status=(bank[i]?"Профиль загружен":"Пустой слот · стандартные настройки")+" · изменения ещё не отправлены"
+        status=(bank[i]?"Profile loaded":"Empty slot · defaults loaded")+" · settings have not been applied"
     }
     function startMonitor(){
-        startLCD=false;resumeWidgets=lcd.running; status="Запуск монитора…";sending=false;reconnect=false;phase="Подготовка…";rate=""
+        modeKnown=true;displayMonitor=true;startLCD=false;resumeWidgets=lcd.running; status="Starting monitor…";sending=false;reconnect=false;phase="Preparing…";rate=""
         if(lcd.running){pending=true;lcd.stop()}else monitor.start(["session"])
     }
     function dashboard(){
-        startLCD=false;let ids=cfg.ids.slice(0,cfg.count)
-        for(let i of ids)if(i>=5 && stat(i)==="—"){status=labels[i]+" · датчик недоступен";return}
-        sending=true;status="Передаю макет на LCD…"
+        startLCD=false;let ids=cfg.ids.slice(0,cells.length)
+        for(let i of ids)if(i>=5 && stat(i)==="—"){status=labels[i]+" · sensor unavailable";return}
+        sending=true;status="Sending layout…"
         if(lcd.running){reconnect=true;lcd.stop();return}
-        lcd.start(["dashboard","--widgets",ids.map(i=>source[i]).join(","),"--colors",cfg.colors.slice(0,cfg.count).join(","),"--brightness",String(cfg.light),cfg.img?"--image":"--background",cfg.img||cfg.bg])
+        lcd.start(["dashboard","--layout",String(gridId),"--widgets",ids.map(i=>source[i]).join(","),"--colors",cfg.colors.slice(0,cells.length).join(","),"--brightness",String(cfg.light),cfg.img?"--image":"--background",cfg.img||cfg.bg])
+    }
+    // Firmware layout numbers 1 to 10, in 4 by 2 logical units.
+    readonly property var grids:[
+        [[0,0,4,2]],
+        [[0,0,1,1],[1,0,1,1],[2,0,1,1],[3,0,1,1],[0,1,1,1],[1,1,1,1],[2,1,1,1],[3,1,1,1]],
+        [[0,0,2,2],[2,0,1,1],[3,0,1,1],[2,1,1,1],[3,1,1,1]],
+        [[0,0,2,1],[2,0,1,1],[3,0,1,1],[0,1,2,1],[2,1,1,1],[3,1,1,1]],
+        [[0,0,2,2],[2,0,1,1],[3,0,1,1],[2,1,2,1]],
+        [[0,0,2,1],[2,0,1,1],[3,0,1,1],[0,1,1,1],[1,1,1,1],[2,1,1,1],[3,1,1,1]],
+        [[0,0,1,1],[1,0,1,1],[2,0,2,1],[0,1,2,1],[2,1,1,1],[3,1,1,1]],
+        [[0,0,2,1],[0,1,2,1],[2,0,2,2]],
+        [[0,0,1,1],[1,0,1,1],[2,0,1,1],[3,0,1,1],[0,1,2,1],[2,1,2,1]],
+        [[0.5,0.5,1,1],[1.5,0.5,1,1],[2.5,0.5,1,1]]
+    ]
+    readonly property int gridId:cfg.grid>=1&&cfg.grid<=10?cfg.grid:(cfg.count===8?2:10)
+    readonly property var cells:grids[gridId-1]
+    property bool displayMonitor:false
+    property bool modeKnown:false
+    function chooseMonitor(){
+        if(sending||busyMode||closingApp)return
+        modeKnown=true;displayMonitor=true;startMonitor()
+    }
+    function chooseWidgets(){
+        if(stopping||pending||sending||closingApp)return
+        modeKnown=true;startLCD=false
+        if(monitor.running){requestedWidgets=true;stopping=true;monitor.stop()}
+        else if(lcdType===2){requestedWidgets=true;monitor.start(["restore"])}
+        else {displayMonitor=false;dashboard()}
+    }
+    property bool fanSession:false
+    property bool releasing:false
+    property bool armNext:false
+
+    property var aliases:({})
+    property bool ccBusy:false
+    property bool ccReady:false
+    property var channels:[]
+    property var graphs:[]
+    property int ccIndex:-1
+    property var choices:({})
+    readonly property var currentCC:ccIndex<0?null:(channels[ccIndex]||null)
+    readonly property var sensorsCC:{
+        let list=[]
+        for(let g of graphs)if(!list.some(t=>t.source===g.source))list.push(g)
+        return list
+    }
+    readonly property var choice:currentCC?(choices[currentCC.key]||{}):({})
+    readonly property var matching:graphs.filter(g=>g.source===choice.source)
+    readonly property int graphIndex:graphs.findIndex(g=>g.uid===choice.uid&&g.source===choice.source)
+    function chooseCC(g){
+        if(!g||!currentCC)return
+        let x=clone(choices);x[currentCC.key]={uid:g.uid,source:g.source};choices=x
+    }
+    function shortName(k,fallback){return aliases[k]||fallback}
+    function labelKey(c){return c.board&&/^fan[1-7]$/.test(c.channel)?c.channel:c.key}
+    function saveName(k,v){
+        let x=clone(aliases)
+        if(v.trim())x[k]=v.trim();else delete x[k]
+        aliases=x;desktop.renameFans(JSON.stringify(x))
+    }
+    function disconnectCooler(){
+        cooler.release();ccIndex=-1;ccReady=false;ccBusy=false;channels=[];graphs=[];ccToken.clear()
+    }
+    Connections{
+        target:cooler
+        function onReady(devices,profiles){
+            ccBusy=false;ccReady=true;channels=Array.from(devices);graphs=Array.from(profiles);ccIndex=devices.length?0:-1
+            status=devices.length+" controllable channels · "+profiles.length+" graph profiles"
+        }
+        function onError(s){ccBusy=false;status=s}
+        function onApplied(){ccBusy=false;status="CoolerControl accepted the selected profile"}
+    }
+    function releaseHub(){
+        armNext=false;startHub=false
+        if(hub.running&&!releasing){releasing=true;hub.stop()}
+    }
+    function setExternal(v){
+        if(v)releaseHub()
+        option("external",v)
+        desktop.externalLighting(opts.external)
+        if(opts.external){status=releasing?"Releasing Hub V3…":"Hub V3 released"}
+    }
+    function setFans(v){
+        if(!v){disconnectCooler();if(fanSession||armNext)releaseHub()}
+        option("fans",v)
+    }
+    function openFan(){
+        if(!opts.fans||opts.external||releasing||closingApp)return
+        startHub=false
+        if(hub.running){releasing=true;armNext=true;hub.stop();return}
+        fanSession=true;hub.start(["control-fans"])
     }
     function command(v){
-        startHub=false;if(!hub.running)hub.start(["control"])
-        if(v)hub.send(v)
+        if(opts.external||releasing||closingApp||!v)return
+        startHub=false
+        if(!hub.running){fanSession=false;hub.start(["control"])}
+        hub.send(v)
     }
     function spec(z){
         let mult=z.pal===8?z.a+","+z.b:presets[z.pal]
@@ -101,7 +193,7 @@ ApplicationWindow {
         if(cfg.sync)command("sync "+spec(cfg.zones[0]))
         else for(let i=0;i<4;i++)command(zoneKeys[i]+" "+spec(cfg.zones[i]))
     }
-    property var opts: ({auto:false,tray:true,hide:false,keep:true,mini:false,delay:5,display:0,hub:0})
+    property var opts: ({auto:false,tray:true,hide:false,keep:true,mini:false,delay:5,display:0,hub:0,external:false,fans:false})
     property bool forceQuit:false
     property bool waitTray:false
     property bool startLCD:false
@@ -117,13 +209,16 @@ ApplicationWindow {
     function option(k,v){
         let x=clone(opts);x[k]=v
         if(desktop.configure(JSON.stringify(x),x.auto)){
-            opts=x;desktop.setTray(x.tray);status="Настройки сохранены"
-        }else status="Не удалось записать настройки KDE"
+            opts=x;desktop.setTray(x.tray);status="Settings saved"
+        }else {
+            if((k==="external"&&v)||(k==="fans"&&!v))opts=x
+            status="Could not save KDE settings"
+        }
     }
     function endSession(){
         forceQuit=true;closingApp=true;resumeWidgets=false;reconnect=false
         startLCD=false;startHub=false
-        if(monitor.running){stopping=true;monitor.stop();status="Возвращаю LCD в режим виджетов…"}
+        if(monitor.running){stopping=true;monitor.stop();status="Restoring widgets…"}
         else Qt.quit()
     }
     function beginStartup(){
@@ -131,12 +226,16 @@ ApplicationWindow {
             let pref=JSON.parse(desktop.options())
             for(let key in opts)if(typeof pref[key]===typeof opts[key])opts[key]=pref[key]
         }catch(e){}
-        let o=clone(opts);o.auto=desktop.automatic();opts=o
+        try{let a=JSON.parse(desktop.fanNames());if(a)aliases=a}catch(e){}
+        let o=clone(opts);o.auto=desktop.automatic()
+        if(o.hub===3){o.external=true;o.hub=0}
+        if(o.hub===1)o.hub=0
+        opts=o;desktop.externalLighting(o.external)
         desktop.setTray(opts.tray)
         waitTray=opts.tray&&opts.hide
         if(!waitTray)win.show()
         else if(!desktop.trayReady)trayGrace.start()
-        startLCD=opts.display>0;startHub=opts.hub>0
+        startLCD=opts.display>0;startHub=opts.hub===2&&!opts.external
         if(startLCD||startHub){initialDelay.interval=opts.delay*1000+300;initialDelay.start()}
     }
     Timer{id:trayGrace;interval:12000;onTriggered:if(waitTray&&!desktop.trayReady)reveal()}
@@ -146,17 +245,15 @@ ApplicationWindow {
         onTriggered:{
             if(startLCD&&lcdType>0&&!lcd.running&&!busyMode){
                 startLCD=false
-                if(opts.display===1){if(lcdType===2){requestedWidgets=true;monitor.start(["restore"])}else dashboard()}
-                if(opts.display===2)startMonitor()
+                if(opts.display===1)chooseWidgets()
+                if(opts.display===2)chooseMonitor()
             }
             if(startHub&&hubPresent&&!hub.running){
                 startHub=false
-                if(opts.hub===1)command("")
-                if(opts.hub===2)light()
-                if(opts.hub===3)command("sdk "+cfg.sdkLevel)
+                if(opts.hub===2&&!opts.external)light()
             }
             if(++retries>=30){
-                if(startLCD||startHub)status="Автозапуск · проверь подключение устройств и режим LCD"
+                if(startLCD||startHub)status="Startup timed out. Check the devices and LCD mode."
                 startLCD=false;startHub=false
             }
             if(!startLCD&&!startHub)stop()
@@ -174,11 +271,8 @@ ApplicationWindow {
             if(closingApp)return
             if(op==="show"||op==="settings"){if(op==="settings")tab=3;reveal()}
             if(op==="lighting")light()
-            if(op==="monitor"&&!busyMode&&!sending&&lcdType>0)startMonitor()
-            if(op==="widgets"&&!stopping&&!sending&&!pending){
-                if(monitor.running){requestedWidgets=true;stopping=true;monitor.stop()}
-                else if(lcdType===2){requestedWidgets=true;monitor.start(["restore"])}else dashboard()
-            }
+            if(op==="monitor"&&lcdType>0)chooseMonitor()
+            if(op==="widgets")chooseWidgets()
         }
     }
     Component.onCompleted:{
@@ -197,22 +291,28 @@ ApplicationWindow {
     }
     Connections{
         target:telemetry
-        function onLine(s){if(s.startsWith("STAT ")){readings=s.substring(5).split(" ");if(desktop.trayReady)desktop.hint("EX6 Max · CPU "+stat(0)+" · GPU "+stat(1)+(rate?"\n"+rate:""))}}
+        function onLine(s){
+            if(!s.startsWith("STAT "))return
+            readings=s.substring(5).split(" ")
+            if(!modeKnown&&lcdType>0&&!busyMode){modeKnown=true;displayMonitor=lcdType===2}
+            if(desktop.trayReady)desktop.hint("EX6 Max · CPU "+stat(0)+" · GPU "+stat(1)+(rate?"\n"+rate:""))
+        }
     }
     Connections{
         target:monitor
         function onLine(s){
-            if(s.startsWith("PHASE "))phase=s.substring(6)
-            if(s.startsWith("CARD ")){phase="DRM подключён   ·   "+s.substring(5);status=phase}
+            if(s.startsWith("PHASE ")){phase=s.substring(6);status=phase}
+            if(s.startsWith("CARD ")){phase="DRM connected   ·   "+s.substring(5);status=phase}
             if(s.startsWith("RATE ")){
-                let a=s.split(" ");rate=a[4]==="0"?"Кадров пока нет. Проверь выход в KDE.":a[1]+" кадр/с   ·   "+a[2]+" МБ/с   ·   ошибок "+a[3]
+                let a=s.split(" ");rate=a[4]==="0"?"No frames yet. Check the display in KDE.":a[1]+" FPS queued   ·   "+a[2]+" MB/s   ·   errors "+a[3]
             }
             if(s.startsWith("ERROR ")){phase=s.substring(6);status=phase;resumeWidgets=false;if(!win.visible&&!closingApp)reveal()}
-            if(s==="RESTORED"){phase="LCD готов к виджетам";status=phase}
+            if(s==="RESTORED"){phase="LCD ready for widgets";status=phase}
         }
         function onDone(ok){
             stopping=false;pending=false;rate=""
             if(closingApp){Qt.quit();return}
+            displayMonitor=!ok&&lcdType===2
             if(ok&&(resumeWidgets||requestedWidgets))Qt.callLater(dashboard)
             requestedWidgets=false
             resumeWidgets=false
@@ -221,7 +321,7 @@ ApplicationWindow {
     Connections{
         target:lcd
         function onLine(s){
-            if(s.startsWith("Layout sent")){status="Виджеты обновляются · "+cfg.light+"%";sending=false;phase=""}
+            if(s.startsWith("Layout sent")){status="Widgets active · "+cfg.light+"%";sending=false;phase=""}
             if(s.startsWith("ex6:")||s.startsWith("ERROR "))status=s
         }
         function onDone(ok){
@@ -235,11 +335,14 @@ ApplicationWindow {
         target:hub
         function onLine(s){
             if(s.startsWith("HUB ")){
-                let a=s.split(" ");rpm=a[1];pwm=a[2];upstream=a[3]==="1"?"Плата":a[3]==="0"?"Хаб":"—"
-            }else if(s.startsWith("SDK ")){sdk=s==="SDK ON";status=sdk?"OpenRGB · ожидаю клиента на 127.0.0.1:6743":"Включено ручное управление"}
-            else if(!s.startsWith("Hub V3 отвечает"))status=s
+                let a=s.split(" ");rpm=a[1];pwm=a[2];upstream=a[3]==="1"?"Board":a[3]==="0"?"Hub":"—"
+            }else if(!s.startsWith("Hub V3 online"))status=s
         }
-        function onDone(ok){rpm="—";pwm="—";upstream="—";sdk=false}
+        function onDone(ok){
+            rpm="—";pwm="—";upstream="—";fanSession=false;releasing=false
+            if(opts.external)status="Hub V3 released"
+            if(armNext){armNext=false;Qt.callLater(openFan)}
+        }
     }
     component Txt: Text{
         color:ink;font.pixelSize:14;verticalAlignment:Text.AlignVCenter
@@ -338,16 +441,68 @@ ApplicationWindow {
     ColorDialog{
         id:picker
         property var applyColor
-        title:"Выбор цвета"
+        title:"Select color"
         function choose(rgb,fn){applyColor=fn;selectedColor="#"+rgb;open()}
         onAccepted:applyColor(selectedColor.toString().slice(-6).toUpperCase())
     }
     FileDialog{
         id:bgDialog
-        title:"Фон виджетов"
-        nameFilters:["Изображения (*.jpg *.jpeg *.png *.webp *.JPG *.PNG)"]
+        title:"Widget background"
+        nameFilters:["Images (*.jpg *.jpeg *.png *.webp *.JPG *.PNG)"]
         onAccepted:change("img",desktop.path(selectedFile))
     }
+    component Toggle: Switch{
+        id:toggle
+        indicator:Rectangle{
+            x:toggle.leftPadding;y:(toggle.height-height)/2;implicitWidth:48;implicitHeight:25;radius:13
+            color:toggle.checked?accent:"#394956"
+            Rectangle{width:19;height:19;radius:10;x:toggle.checked?26:3;y:3;color:toggle.checked?"#073736":"#e6f0f3"}
+        }
+    }
+    component Alias: TextField{
+        property string channelKey
+        Layout.fillWidth:true;implicitHeight:39;maximumLength:40
+        selectByMouse:true;color:ink;leftPadding:12;placeholderTextColor:sub
+        background:Rectangle{color:"#11191f";radius:6;border.color:parent.activeFocus?accent:"#41505a"}
+        text:aliases[channelKey]||""
+        onEditingFinished:{saveName(channelKey,text);focus=false}
+
+    }
+    Dialog{
+        id:ccConfirm;modal:true;anchors.centerIn:parent;width:490;title:"Assign CoolerControl profile?"
+        contentItem:Txt{
+            wrapMode:Text.WordWrap;elide:Text.ElideNone
+            text:currentCC&&graphIndex>=0?currentCC.device+" / "+currentCC.channel+"  ·  "+graphs[graphIndex].sensor+"\n"+graphs[graphIndex].name+"\n\nThis changes the active profile for this channel in CoolerControl. It stays assigned after EX6 closes.":""
+        }
+        footer:DialogButtonBox{
+            Btn{text:"Cancel";DialogButtonBox.buttonRole:DialogButtonBox.RejectRole}
+            Btn{text:"Assign";high:true;DialogButtonBox.buttonRole:DialogButtonBox.AcceptRole}
+        }
+        onAccepted:if(opts.fans&&ccReady&&graphIndex>=0&&!ccBusy){ccBusy=true;cooler.assign(ccIndex,graphIndex)}
+    }
+                        component CurveView: Rectangle{
+                            property var values:[];Layout.fillWidth:true;implicitHeight:240;radius:8;color:"#10191e"
+                            Canvas{
+                                id:graph;anchors.fill:parent
+                                property var points:parent.values
+                                onPointsChanged:requestPaint()
+                                onVisibleChanged:requestPaint()
+                                onPaint:{
+                                    let c=getContext("2d");c.reset()
+                                    let X=n=>55+(width-86)*n/100
+                                    let Y=n=>height-36-(height-60)*n/100
+                                    c.font="12px sans-serif";c.fillStyle="#a6b5c0";c.lineWidth=1;c.strokeStyle="#30404a"
+                                    for(let n=0;n<=100;n+=20){
+                                        c.beginPath();c.moveTo(X(n),Y(0));c.lineTo(X(n),Y(100));c.moveTo(X(0),Y(n));c.lineTo(X(100),Y(n));c.stroke()
+                                        c.fillText(n+"°C",X(n)-10,height-13);c.fillText(n+"%",11,Y(n)+4)
+                                    }
+                                    let a=points;if(a.length<4)return;c.beginPath();c.moveTo(X(a[0]),Y(a[1]))
+                                    for(let i=2;i<a.length;i+=2)c.lineTo(X(a[i]),Y(a[i+1]))
+                                    c.lineWidth=3;c.strokeStyle="#24d6c1";c.stroke();c.lineTo(X(a[a.length-2]),Y(0));c.lineTo(X(a[0]),Y(0));c.closePath();c.fillStyle="#163a3b";c.globalAlpha=0.56;c.fill();c.globalAlpha=1
+                                    for(let i=0;i<a.length;i+=2){c.beginPath();c.arc(X(a[i]),Y(a[i+1]),5,0,Math.PI*2);c.fillStyle=i>=6?"#ffaa6c":"#eaffff";c.fill()}
+                                }
+                            }
+                        }
     ColumnLayout{
         anchors.fill:parent;spacing:0
         RowLayout{
@@ -363,11 +518,11 @@ ApplicationWindow {
                 Item{Layout.fillWidth:true}
             }
             Repeater{
-                model:["Экран","Подсветка","Вентиляторы","Настройки"]
+                model:["Display","Lighting","Fans","Settings"]
                 Btn{text:modelData;chosen:tab===index;onClicked:tab=index;Layout.fillWidth:true;Layout.minimumWidth:implicitWidth}
             }
             Item{Layout.fillWidth:true}
-            Btn{text:"Журнал";onClicked:desktop.log()}
+            Btn{text:"Log";onClicked:desktop.log()}
         }
         Rule{}
         RowLayout{
@@ -379,7 +534,7 @@ ApplicationWindow {
                     ScrollBar.vertical:ScrollBar{}
                     ColumnLayout{
                         id:side;spacing:12;x:19;y:22;width:parent.width-38
-                        Cap{text:"СИСТЕМА"}
+                        Cap{text:"SYSTEM"}
                         RowLayout{Layout.fillWidth:true;spacing:0;Dial{idx:0}Dial{idx:1}}
                         Repeater{
                             model:3
@@ -387,27 +542,27 @@ ApplicationWindow {
                                 spacing:7;Layout.fillWidth:true
                                 RowLayout{
                                     Layout.fillWidth:true
-                                    Txt{Layout.fillWidth:true;font.pixelSize:13;text:[cpuName||"CPU",gpuName||"GPU","Память"][index]}
+                                    Txt{Layout.fillWidth:true;font.pixelSize:13;text:[cpuName||"CPU",gpuName||"GPU","Memory"][index]}
                                     Txt{font.weight:Font.DemiBold;font.pixelSize:13;text:[stat(3),stat(2),stat(4)][index]}
                                 }
                                 Meter{value:index===2?100*(Number(readings[4])||0)/(Number(readings[5])||1):Number(readings[3-index])||0}
                             }
                         }
                         Rule{Layout.topMargin:7}
-                        Cap{text:"ОХЛАЖДЕНИЕ"}
+                        Cap{visible:fanSession||readings.slice(6,13).some(v=>Number(v)>0);text:"COOLING"}
                         Repeater{
                             model:7
                             RowLayout{
                                 visible:Number(readings[6+index])>0;Layout.fillWidth:true
-                                Txt{text:"Плата  /  FAN "+(index+1);color:sub;Layout.fillWidth:true;font.pixelSize:13}
-                                Txt{text:val(6+index," об/мин");font.pixelSize:13}
+                                Txt{text:shortName("fan"+(index+1),"Board / FAN "+(index+1));color:sub;Layout.fillWidth:true;font.pixelSize:13}
+                                Txt{text:val(6+index," RPM");font.pixelSize:13}
                             }
                         }
-                        RowLayout{Layout.fillWidth:true;Txt{text:"Hub V3";color:sub;Layout.fillWidth:true}Txt{text:rpm==="—"?"—":rpm+" об/мин"}}
-                        Meter{value:Number(pwm)||0}
-                        RowLayout{Layout.fillWidth:true;Txt{text:"PWM";color:sub;Layout.fillWidth:true}Txt{text:pwm==="—"?"—":pwm+"%"}}
+                        RowLayout{visible:fanSession;Layout.fillWidth:true;Txt{text:shortName("hub","Hub V3");color:sub;Layout.fillWidth:true}Txt{text:rpm==="—"?"—":rpm+" RPM"}}
+                        Meter{visible:fanSession;value:Number(pwm)||0}
+                        RowLayout{visible:fanSession;Layout.fillWidth:true;Txt{text:"PWM";color:sub;Layout.fillWidth:true}Txt{text:pwm==="—"?"—":pwm+"%"}}
                         Rule{Layout.topMargin:5}
-                        Cap{text:"УСТРОЙСТВА"}
+                        Cap{text:"DEVICES"}
                         Repeater{
                             model:["NexLinq Hub V3","LCD10-HD"]
                             RowLayout{
@@ -418,8 +573,7 @@ ApplicationWindow {
                                 Txt{text:parent.present?(index===0?"USB":lcdType===1?"HID":"DRM"):"—";color:sub;font.pixelSize:12}
                             }
                         }
-                        Btn{Layout.fillWidth:true;text:hub.running?"Завершить сеанс хаба":"Подключить хаб";onClicked:hub.running?hub.stop():command("")}
-                        Note{text:hub.running?"Хаб получает температуры CPU и GPU.":"Для чтения оборотов открой сеанс хаба."}
+                        Btn{Layout.fillWidth:true;visible:hub.running&&!opts.external;enabled:!releasing;text:"Release hub";onClicked:releaseHub()}
                     }
                 }
             }
@@ -437,38 +591,32 @@ ApplicationWindow {
                         RowLayout{
                             Layout.fillWidth:true
                             ColumnLayout{
-                                spacing:5;Layout.fillWidth:true
-                                Cap{text:"LCD10-HD     /     USB 2.0"}
-                                Txt{text:"Третий монитор";font.pixelSize:23;font.bold:true}
+                                Layout.fillWidth:true
+                                Cap{text:"LCD10-HD    /    1600 × 720"}
+                                Txt{text:"Display mode";font.pixelSize:21;font.bold:true}
                             }
                             Item{Layout.fillWidth:true}
-                            Btn{visible:lcdType===2&&!busyMode;text:"Вернуть виджеты";onClicked:{requestedWidgets=true;monitor.start(["restore"])}}
-                            Btn{
-                                text:busyMode?(stopping?"Остановка…":"Остановить"):"Подключить"
-                                high:!busyMode;enabled:!pending&&!stopping&&!sending
-                                onClicked:{
-                                    if(monitor.running){stopping=true;monitor.stop()}
-                                    else startMonitor()
-                                }
-                            }
+                            Btn{text:"Widgets";chosen:!displayMonitor;enabled:!pending&&!stopping&&!sending&&!requestedWidgets;onClicked:if(displayMonitor)chooseWidgets()}
+                            Btn{text:"Third monitor";chosen:displayMonitor;enabled:!busyMode&&!sending;onClicked:chooseMonitor()}
                         }
                         RowLayout{
+                            visible:displayMonitor||busyMode
                             Layout.fillWidth:true;spacing:14
                             ColumnLayout{
-                                Layout.fillWidth:true;spacing:6
-                                Txt{text:"1600 × 720    /    60 Гц    /    DRM";color:accent;font.weight:Font.DemiBold}
-                                Note{text:stopping?"Возвращаю LCD в режим виджетов…":rate||phase||(lcdType===2?"Панель в режиме монитора. Останови внешний сеанс перед возвратом.":"Отдельный рабочий стол. Положение и обои задаются в KDE.")}
+                                Layout.fillWidth:true
+                                Txt{text:"DRM    /    60 Hz";color:accent;font.bold:true}
+                                Note{text:stopping?"Restoring widgets…":rate||phase||"Select Third monitor to resume the renderer."}
                             }
-                            Btn{text:"Экраны KDE";onClicked:if(!desktop.displays())status="Открой настройки дисплеев в KDE"}
+                            Btn{text:"KDE Displays";onClicked:if(!desktop.displays())status="Open Display Configuration in KDE"}
                         }
                     }
                     Panel{
-                        visible:tab===0
+                        visible:tab===0&&!displayMonitor&&!busyMode
                         RowLayout{
                             Layout.fillWidth:true
-                            Txt{text:"Виджеты";font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
-                            Btn{text:"Стоп";visible:lcd.running;enabled:!sending&&!busyMode;onClicked:{lcd.stop();status="Обновление виджетов остановлено"}}
-                            Btn{text:sending?"Передача…":lcd.running?"Обновить макет":"Применить";high:true;enabled:!busyMode&&!sending&&lcdType!==2;onClicked:dashboard()}
+                            Txt{text:"Widgets";font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
+                            Btn{text:"Stop";visible:lcd.running;enabled:!sending&&!busyMode;onClicked:{lcd.stop();status="Widget updates stopped"}}
+                            Btn{text:sending?"Sending…":lcd.running?"Update layout":"Apply";high:true;enabled:!busyMode&&!sending&&lcdType!==2;onClicked:dashboard()}
                         }
                         RowLayout{
                             Layout.fillWidth:true;spacing:18
@@ -477,49 +625,63 @@ ApplicationWindow {
                                 color:"#"+cfg.bg;radius:7;clip:true
                                 Image{anchors.fill:parent;source:desktop.url(cfg.img);sourceSize.width:1200;fillMode:Image.PreserveAspectCrop;asynchronous:true;visible:cfg.img!==""}
                                 Repeater{
-                                    model:cfg.count
+                                    model:cells.length
                                     Rectangle{
-                                        width:parent.width/4-5;height:parent.height/2-5;radius:6
-                                        x:(cfg.count===3?0.5+index:index%4)*parent.width/4+2.5
-                                        y:(cfg.count===3?0.5:Math.floor(index/4))*parent.height/2+2.5
+                                        property var box:cells[index]||[0,0,1,1]
+                                        width:parent.width*box[2]/4-5;height:parent.height*box[3]/2-5;radius:6
+                                        x:box[0]*parent.width/4+2.5;y:box[1]*parent.height/2+2.5
                                         color:"#401c2b36";border.color:"#353c6066"
                                         property int n:cfg.ids[index]
                                         Column{
                                             anchors.centerIn:parent;spacing:4
-                                            Txt{anchors.horizontalCenter:parent.horizontalCenter;text:["CPU","GPU","GPU %","CPU %","RAM","FAN 1","FAN 2","FAN 3","FAN 4","FAN 5","FAN 6","FAN 7"][parent.parent.n];font.bold:true;color:"#"+cfg.colors[index];font.pixelSize:Math.max(11,parent.parent.width*0.105)}
-                                            Txt{anchors.horizontalCenter:parent.horizontalCenter;text:stat(parent.parent.n);font.bold:true;font.pixelSize:parent.parent.width*(parent.parent.n===4?0.16:0.23)}
+                                            Txt{anchors.horizontalCenter:parent.horizontalCenter;text:["CPU","GPU","GPU %","CPU %","RAM","FAN 1","FAN 2","FAN 3","FAN 4","FAN 5","FAN 6","FAN 7"][parent.parent.n];font.bold:true;color:"#"+cfg.colors[index];font.pixelSize:Math.max(11,Math.min(parent.parent.width*0.105,parent.parent.height*0.19))}
+                                            Txt{anchors.horizontalCenter:parent.horizontalCenter;text:stat(parent.parent.n);font.bold:true;font.pixelSize:Math.min(parent.parent.height*0.32,parent.parent.width*(parent.parent.n===4?0.16:0.23))}
                                         }
                                     }
                                 }
                             }
                             ColumnLayout{
                                 Layout.preferredWidth:Math.min(295,scroll.width*0.35);spacing:11
-                                Cap{text:"МАКЕТ LCD"}
-                                RowLayout{
-                                    Layout.fillWidth:true
+                                Cap{text:"LAYOUT   /   "+cells.length+(cells.length===1?" WIDGET":" WIDGETS")}
+                                GridLayout{
+                                    columns:5;Layout.fillWidth:true;rowSpacing:5;columnSpacing:5
                                     Repeater{
-                                        model:[3,8]
-                                        Btn{
-                                            Layout.fillWidth:true;text:modelData===3?"Три":"Сетка 4 × 2";chosen:cfg.count===modelData
-                                            onClicked:change("count",modelData)
+                                        model:10
+                                        Button{
+                                            id:tile;property int gridNumber:index+1
+                                            implicitWidth:30;implicitHeight:38;Layout.fillWidth:true;padding:4
+                                            background:Rectangle{color:tile.gridNumber===gridId?"#194845":"#10191e";radius:5;border.color:tile.hovered||tile.gridNumber===gridId?accent:edge}
+                                            contentItem:Item{
+                                                Repeater{
+                                                    model:grids[tile.gridNumber-1]
+                                                    Rectangle{
+                                                        x:Math.floor(modelData[0]*parent.width/4)+1;y:Math.floor(modelData[1]*parent.height/2)+1
+                                                        width:Math.max(1,Math.floor((modelData[0]+modelData[2])*parent.width/4)-x-1);height:Math.floor((modelData[1]+modelData[3])*parent.height/2)-y-1
+                                                        radius:1;color:gridId===tile.gridNumber?accent:"#778b98"
+                                                    }
+                                                }
+                                            }
+                                            Accessible.name:"Layout "+gridNumber
+                                            ToolTip.visible:hovered;ToolTip.text:"Layout "+gridNumber+" · "+grids[gridNumber-1].length+" widgets"
+                                            onClicked:change("grid",gridNumber)
                                         }
                                     }
                                 }
                                 RowLayout{
                                     Swatch{rgb:cfg.bg;onClicked:picker.choose(cfg.bg,function(v){change("bg",v);change("img","")})}
-                                    Btn{Layout.fillWidth:true;text:cfg.img?"Сменить фон":"Фон из файла";onClicked:bgDialog.open()}
+                                    Btn{Layout.fillWidth:true;text:cfg.img?"Change image":"Image file";onClicked:bgDialog.open()}
                                     Btn{visible:cfg.img!=="";text:"×";onClicked:change("img","")}
                                 }
-                                Note{text:"Яркость виджетов"}
+                                Note{text:"Brightness"}
                                 Level{from:10;value:cfg.light;onEdited:n=>change("light",n)}
                             }
                         }
                         Rule{}
-                        Cap{text:"ДАТЧИКИ И ЦВЕТА"}
+                        Cap{text:"SENSORS & COLORS"}
                         GridLayout{
                             Layout.fillWidth:true;columns:width>730?3:2;columnSpacing:14;rowSpacing:10
                             Repeater{
-                                model:cfg.count
+                                model:cells.length
                                 RowLayout{
                                     Layout.fillWidth:true;Layout.preferredWidth:230;spacing:7
                                     Txt{text:index+1;color:sub;font.pixelSize:13}
@@ -528,16 +690,24 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Note{text:busyMode?"Останови монитор, чтобы отправить макет.":"Предпросмотр схематичный. Цвет меняется нажатием на образец."}
                     }
                     Panel{
                         visible:tab===1
                         RowLayout{
                             Layout.fillWidth:true
-                            Txt{text:"Подсветка";font.pixelSize:22;font.bold:true;Layout.fillWidth:true}
-                            Btn{text:"Все вместе";chosen:cfg.sync;onClicked:change("sync",true)}
-                            Btn{text:"По зонам";chosen:!cfg.sync;onClicked:change("sync",false)}
-                            Btn{text:"Применить";high:true;onClicked:light()}
+                            Txt{text:"OpenRGB integration";font.pixelSize:19;font.bold:true;Layout.fillWidth:true}
+                            Toggle{checked:opts.external;enabled:!releasing;onClicked:setExternal(checked)}
+                        }
+                    }
+                    Panel{
+                        visible:tab===1&&!opts.external
+                        enabled:!releasing
+                        RowLayout{
+                            Layout.fillWidth:true
+                            Txt{text:"Lighting";font.pixelSize:22;font.bold:true;Layout.fillWidth:true}
+                            Btn{text:"Sync all";chosen:cfg.sync;onClicked:change("sync",true)}
+                            Btn{text:"By zone";chosen:!cfg.sync;onClicked:change("sync",false)}
+                            Btn{text:"Apply";high:true;onClicked:light()}
                         }
                         GridLayout{
                             Layout.fillWidth:true;columns:width>695?4:2;columnSpacing:9;rowSpacing:9
@@ -560,17 +730,13 @@ ApplicationWindow {
                             Layout.fillWidth:true;spacing:16
                             ColumnLayout{
                                 Layout.fillWidth:true
-                                Cap{text:"ЭФФЕКТ"}
+                                Cap{text:"EFFECT"}
                                 Pick{Layout.fillWidth:true;model:effects;currentIndex:selected.mode;onActivated:n=>changeZ("mode",n)}
                             }
-                            ColumnLayout{
-                                Layout.fillWidth:true;visible:[3,5,6].includes(selected.mode)
-                                Cap{text:"ПАЛИТРА"}
-                                Pick{Layout.fillWidth:true;model:presetNames.concat(["Свои цвета"]);currentIndex:selected.pal;onActivated:n=>changeZ("pal",n)}
-                            }
+                            Btn{visible:[3,5,6].includes(selected.mode);text:"Custom colors";chosen:selected.pal===8;onClicked:changeZ("pal",8);Layout.alignment:Qt.AlignBottom}
                             ColumnLayout{
                                 visible:[0,2,4].includes(selected.mode)||([3,5,6].includes(selected.mode)&&selected.pal===8)
-                                Cap{text:"ЦВЕТ"}
+                                Cap{text:"COLOR"}
                                 RowLayout{
                                     Swatch{rgb:selected.a;onClicked:picker.choose(selected.a,function(v){changeZ("a",v)})}
                                     Swatch{visible:![0,2].includes(selected.mode);rgb:selected.b;onClicked:picker.choose(selected.b,function(v){changeZ("b",v)})}
@@ -600,90 +766,150 @@ ApplicationWindow {
                         RowLayout{
                             visible:selected.mode<7;Layout.fillWidth:true;spacing:16
                             ColumnLayout{
-                                Layout.fillWidth:true;Cap{text:"ЯРКОСТЬ"}
+                                Layout.fillWidth:true;Cap{text:"BRIGHTNESS"}
                                 Level{value:selected.level;onEdited:n=>changeZ("level",n)}
                             }
                             ColumnLayout{
-                                visible:selected.mode>0;Cap{text:"СКОРОСТЬ"}
-                                Pick{implicitWidth:166;model:["Медленно","Средне","Быстро"];currentIndex:selected.speed-1;onActivated:n=>changeZ("speed",n+1)}
+                                visible:selected.mode>0;Cap{text:"SPEED"}
+                                Pick{implicitWidth:166;model:["Slow","Medium","Fast"];currentIndex:selected.speed-1;onActivated:n=>changeZ("speed",n+1)}
                             }
                             ColumnLayout{
-                                visible:[1,3,6].includes(selected.mode);Cap{text:"НАПРАВЛЕНИЕ"}
-                                Pick{implicitWidth:155;model:["Обратное","Прямое"];currentIndex:selected.dir;onActivated:n=>changeZ("dir",n)}
+                                visible:[1,3,4,6].includes(selected.mode);Cap{text:"DIRECTION"}
+                                RowLayout{
+                                    Btn{text:"← Left";chosen:selected.dir===0;onClicked:changeZ("dir",0)}
+                                    Btn{text:"Right →";chosen:selected.dir===1;onClicked:changeZ("dir",1)}
+                                }
                             }
                         }
-                        Note{text:cfg.sync?"Все три полосы следуют за подсветкой вентиляторов.":"Выбери зону для редактирования. Кнопка «Применить» отправит настройки всех четырёх зон."}
-                    }
-                    Panel{
-                        visible:tab===1
-                        RowLayout{
-                            Layout.fillWidth:true
-                            Txt{text:"OpenRGB";font.pixelSize:19;font.bold:true;Layout.fillWidth:true}
-                            Cap{text:sdk?"SDK АКТИВЕН":"SDK"}
-                            Btn{text:sdk?"Пауза":"Включить";onClicked:command(sdk?"manual":"sdk "+cfg.sdkLevel)}
-                        }
-                        Note{text:"В OpenRGB подключись как клиент к 127.0.0.1 на порту 6743. EX6 появится как устройство с четырьмя зонами. Ручная отправка приостанавливает синхронизацию."}
-                        RowLayout{Layout.fillWidth:true;Txt{text:"Яркость SDK"}Level{value:cfg.sdkLevel;onEdited:n=>{change("sdkLevel",n);if(sdk)command("sdk "+n)}}}
                     }
                     Panel{
                         visible:tab===2
                         RowLayout{
                             Layout.fillWidth:true
+                            Txt{text:"Fan control";font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
+                            Cap{text:opts.fans?"ENABLED":"EXTERNAL"}
+                            Toggle{checked:opts.fans;enabled:!releasing&&!ccBusy;onClicked:setFans(checked)}
+                        }
+                        Rule{}
+                        Cap{visible:!ccReady||!opts.external;text:"CHANNEL NAMES"}
+                        Repeater{
+                            model:8
+                            RowLayout{
+                                property string key:index===7?"hub":"fan"+(index+1)
+                                visible:index===7?hubPresent&&!opts.external:(readings[index+6]!==undefined&&readings[index+6]!=="-"&&!channels.some(c=>labelKey(c)==="fan"+(index+1)))
+                                Layout.fillWidth:true;spacing:12
+                                Txt{Layout.preferredWidth:135;text:index===7?"Hub V3 · Port 1":"Board · FAN "+(index+1);color:sub}
+                                Alias{channelKey:parent.key;placeholderText:index===7?"Hub fans":"FAN "+(index+1)}
+                                Txt{Layout.preferredWidth:109;horizontalAlignment:Text.AlignRight;text:index===7?(rpm==="—"?"—":rpm+" RPM"):val(index+6," RPM")}
+                            }
+                        }
+                    }
+                    Panel{
+                        visible:tab===2&&opts.fans
+                        RowLayout{
+                            Layout.fillWidth:true
+                            Txt{text:"CoolerControl";font.pixelSize:19;font.bold:true;Layout.fillWidth:true}
+                            Btn{text:"Open CoolerControl";onClicked:desktop.coolerUI()}
+                            Btn{
+                                text:ccBusy?"Working…":ccReady?"Disconnect":"Connect";enabled:!ccBusy;high:!ccReady
+                                onClicked:{
+                                    if(ccReady){disconnectCooler();return}
+                                    ccBusy=true;cooler.discover(ccToken.text);ccToken.clear()
+                                }
+                            }
+                        }
+                        TextField{
+                            id:ccToken;Layout.fillWidth:true;visible:!ccReady;echoMode:TextInput.Password
+                            placeholderText:"Local access token, if required · session only";selectByMouse:true
+                            color:ink;implicitHeight:40
+                        }
+                        Note{visible:ccReady&&channels.length===0;text:"No writable fan channels reported by CoolerControl."}
+                        Note{visible:ccReady&&graphs.length===0;text:"Create a graph profile with a temperature source in CoolerControl, then reconnect."}
+                        Repeater{
+                            model:channels
+                            RowLayout{
+                                Layout.fillWidth:true
+                                Btn{
+                                    Layout.fillWidth:true;Layout.preferredWidth:245;chosen:ccIndex===index
+                                    text:modelData.device+" / "+modelData.channel
+                                    onClicked:ccIndex=index
+                                }
+                                Alias{channelKey:labelKey(modelData);placeholderText:modelData.name}
+                            }
+                        }
+                        ColumnLayout{
+                            Layout.fillWidth:true;spacing:12;visible:currentCC!==null&&graphs.length>0
+                            Cap{text:currentCC?shortName(labelKey(currentCC),currentCC.name).toUpperCase():""}
+                            RowLayout{
+                                Layout.fillWidth:true;spacing:14
+                                ColumnLayout{
+                                    Layout.fillWidth:true;Layout.preferredWidth:250
+                                    Cap{text:"TEMPERATURE SOURCE"}
+                                    Pick{
+                                        Layout.fillWidth:true;model:sensorsCC.map(g=>g.sensor)
+                                        currentIndex:sensorsCC.findIndex(g=>g.source===choice.source)
+                                        displayText:currentIndex<0?"Select a sensor":currentText
+                                        onActivated:n=>chooseCC(sensorsCC[n])
+                                    }
+                                }
+                                ColumnLayout{
+                                    Layout.fillWidth:true;Layout.preferredWidth:250
+                                    Cap{text:"GRAPH PROFILE"}
+                                    Pick{
+                                        Layout.fillWidth:true;model:matching.map(g=>g.name)
+                                        currentIndex:matching.findIndex(g=>g.uid===choice.uid)
+                                        enabled:matching.length>0
+                                        displayText:currentIndex<0?"Select a profile":currentText
+                                        onActivated:n=>chooseCC(matching[n])
+                                    }
+                                }
+                            }
+                            CurveView{visible:graphIndex>=0;values:graphIndex<0?[]:graphs[graphIndex].points.reduce((a,b)=>a.concat(b),[])}
+                            Btn{
+                                Layout.alignment:Qt.AlignRight;high:true;enabled:graphIndex>=0&&!ccBusy
+                                text:"Assign profile";onClicked:ccConfirm.open()
+                            }
+                        }
+                    }
+                    Panel{
+                        visible:tab===2&&opts.fans&&!opts.external&&hubPresent
+                        RowLayout{
+                            Layout.fillWidth:true
                             ColumnLayout{
                                 Layout.fillWidth:true
-                                Cap{text:"NEXLINQ HUB V3    /    ПОРТ 1"}
-                                Txt{text:"Кривая вентиляторов";font.pixelSize:21;font.bold:true}
+                                Cap{text:"NEXLINQ HUB V3    /    PORT 1"}
+                                Txt{text:shortName("hub","Hub fans");font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
                             }
-                            Item{Layout.fillWidth:true}
-                            Btn{text:"Отправить кривую";high:true;enabled:hub.running&&rpm!=="—"&&rpm!=="-";onClicked:confirm.open()}
+                            Btn{text:fanSession?"Release hub":"Connect hub";enabled:!releasing;onClicked:fanSession?releaseHub():openFan()}
+                            Btn{text:"Apply curve";high:true;enabled:fanSession&&!releasing&&hub.running&&rpm!=="—"&&rpm!=="-";onClicked:confirm.open()}
                         }
+                        ColumnLayout{
+                            visible:fanSession;Layout.fillWidth:true;spacing:12
                         RowLayout{
                             Layout.fillWidth:true;spacing:14
                             ColumnLayout{
                                 Layout.fillWidth:true
-                                Cap{text:"ИСТОЧНИК"}
+                                Cap{text:"SOURCE"}
                                 Pick{Layout.fillWidth:true;model:inputs;currentIndex:cfg.src;onActivated:n=>change("src",n)}
                             }
                             ColumnLayout{
                                 Layout.fillWidth:true;enabled:cfg.src!==3
-                                Cap{text:"РЕЖИМ"}
+                                Cap{text:"MODE"}
                                 Pick{Layout.fillWidth:true;model:fanModes;currentIndex:cfg.mode;onActivated:n=>{change("mode",n);if(n<3)change("curve",curves[n].slice())}}
                             }
                             ColumnLayout{
-                                Cap{text:"СЕЙЧАС"}
+                                Cap{text:"LIVE"}
                                 Txt{text:upstream+"   /   "+(pwm==="—"?"—":pwm+"%");Layout.preferredHeight:40}
                             }
                         }
-                        Rectangle{
-                            visible:cfg.src!==3;Layout.fillWidth:true;implicitHeight:240;radius:8;color:"#10191e"
-                            Canvas{
-                                id:graph;anchors.fill:parent
-                                property var points:cfg.curve
-                                onPointsChanged:requestPaint()
-                                onVisibleChanged:requestPaint()
-                                onPaint:{
-                                    let c=getContext("2d");c.reset()
-                                    let X=n=>55+(width-86)*n/100
-                                    let Y=n=>height-36-(height-60)*n/100
-                                    c.font="12px sans-serif";c.fillStyle="#a6b5c0";c.lineWidth=1;c.strokeStyle="#30404a"
-                                    for(let n=0;n<=100;n+=20){
-                                        c.beginPath();c.moveTo(X(n),Y(0));c.lineTo(X(n),Y(100));c.moveTo(X(0),Y(n));c.lineTo(X(100),Y(n));c.stroke()
-                                        c.fillText(n+"°C",X(n)-10,height-13);c.fillText(n+"%",11,Y(n)+4)
-                                    }
-                                    let a=points;c.beginPath();c.moveTo(X(a[0]),Y(a[1]))
-                                    for(let i=2;i<10;i+=2)c.lineTo(X(a[i]),Y(a[i+1]))
-                                    c.lineWidth=3;c.strokeStyle="#24d6c1";c.stroke();c.lineTo(X(100),Y(0));c.lineTo(X(0),Y(0));c.closePath();c.fillStyle="#163a3b";c.globalAlpha=0.56;c.fill();c.globalAlpha=1
-                                    for(let i=0;i<10;i+=2){c.beginPath();c.arc(X(a[i]),Y(a[i+1]),5,0,Math.PI*2);c.fillStyle=i>=6?"#ffaa6c":"#eaffff";c.fill()}
-                                }
-                            }
-                        }
+                        CurveView{visible:cfg.src!==3;values:cfg.curve}
                         GridLayout{
                             visible:cfg.src!==3;Layout.fillWidth:true;columns:width>695?5:3
                             Repeater{
                                 model:5
                                 ColumnLayout{
                                     Layout.fillWidth:true
-                                    Cap{text:"ТОЧКА  "+(index+1)}
+                                    Cap{text:"POINT  "+(index+1)}
                                     SpinBox{
                                         editable:true;Layout.fillWidth:true;enabled:cfg.mode===3&&index>0&&index<3
                                         from:index===0?0:cfg.curve[index*2-2]+1
@@ -705,49 +931,40 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Note{text:!hub.running?"Сначала подключи хаб в боковой панели. Кривая управляет только портом хаба.":cfg.src===3?"Подключи провод PWM от материнской платы к хабу. Управление перейдёт плате.":"Хаб получает температуры во время сеанса. В режиме «Свой» доступны три точки. С 90 °C задано 100% PWM."}
+                        Note{text:cfg.src===3?"Check the PWM cable before applying.":"Port 1 controls all fans on this hub channel."}
+                        }
                     }
                     Panel{
                         visible:tab===3
-                        Txt{text:"Запуск и окно";font.pixelSize:21;font.bold:true}
+                        Txt{text:"Startup and window";font.pixelSize:21;font.bold:true}
                         Repeater{
-                            model:["Запускать при входе в KDE","Значок в системном трее","Запускать со скрытым окном","Закрывать окно в трей","Сворачивать в трей"]
+                            model:["Start at KDE login","Show tray icon","Start hidden","Close to tray","Minimize to tray"]
                             RowLayout{
                                 property string key:["auto","tray","hide","keep","mini"][index]
                                 Layout.fillWidth:true;enabled:index<2||opts.tray;opacity:enabled?1:0.45
                                 Txt{text:modelData;Layout.fillWidth:true}
-                                Switch{
-                                    id:toggle;checked:opts[parent.key];onClicked:option(parent.key,checked)
-                                    indicator:Rectangle{
-                                        x:toggle.leftPadding;y:(toggle.height-height)/2;implicitWidth:48;implicitHeight:25;radius:13
-                                        color:toggle.checked?accent:"#394956"
-                                        Rectangle{
-                                            width:19;height:19;radius:10;x:toggle.checked?26:3;y:3
-                                            color:toggle.checked?"#073736":"#e6f0f3"
-                                        }
-                                    }
-                                }
+                                Toggle{checked:opts[parent.key];onClicked:option(parent.key,checked)}
                             }
                         }
-                        Note{text:!opts.tray?"Закрытие окна завершит работу EX6.":desktop.trayReady?"Для полной остановки выбери «Завершить EX6» в меню значка.":"Трей пока недоступен. Окно останется доступным."}
+                        Note{text:!opts.tray?"Closing the window will quit EX6.":desktop.trayReady?"Use Quit EX6 in the tray to exit.":"Tray unavailable. The window will remain accessible."}
                     }
                     Panel{
                         visible:tab===3
-                        Cap{text:"ПРИ ЗАПУСКЕ EX6"}
+                        Cap{text:"ON STARTUP"}
                         GridLayout{
                             Layout.fillWidth:true;columns:2;columnSpacing:25;rowSpacing:10
-                            Txt{text:"Задержка, с";Layout.fillWidth:true}
+                            Txt{text:"Delay (seconds)";Layout.fillWidth:true}
                             SpinBox{Layout.fillWidth:true;from:0;to:60;value:opts.delay;onValueModified:option("delay",value)}
-                            Txt{text:"Экран"}
-                            Pick{Layout.fillWidth:true;model:["Не менять","Виджеты профиля","Третий монитор"];currentIndex:opts.display;onActivated:n=>option("display",n)}
-                            Txt{text:"Хаб"}
-                            Pick{Layout.fillWidth:true;model:["Не подключать","Только сеанс хаба","Подсветка профиля","Мост OpenRGB"];currentIndex:opts.hub;onActivated:n=>option("hub",n)}
+                            Txt{text:"Display"}
+                            Pick{Layout.fillWidth:true;model:["Leave unchanged","Saved widgets","Third monitor"];currentIndex:opts.display;onActivated:n=>option("display",n)}
+                            Txt{visible:!opts.external;text:"Lighting"}
+                            Pick{visible:!opts.external;Layout.fillWidth:true;model:["Leave unchanged","Apply saved lighting"];currentIndex:opts.hub===2?1:0;onActivated:n=>option("hub",n*2)}
                         }
-                        Note{text:"При запуске используется последний сохранённый профиль. Кривая PWM отправляется только вручную. После задержки EX6 ждёт устройства до 30 секунд."}
+                        Note{text:"EX6 waits up to 30 seconds for devices. Fan curves are never applied at startup."}
                         Rule{}
                         RowLayout{
-                            Note{text:"Настройки окна сохраняются сразу. Для возврата LCD при выходе дождись завершения EX6."}
-                            Btn{text:"Завершить EX6";onClicked:endSession()}
+                            Note{text:"Settings are saved automatically."}
+                            Btn{text:"Quit EX6";onClicked:endSession()}
                         }
                     }
                 }
@@ -757,21 +974,21 @@ ApplicationWindow {
         RowLayout{
             Layout.fillWidth:true;Layout.leftMargin:18;Layout.rightMargin:18;Layout.preferredHeight:66;spacing:10
             Pick{model:names;currentIndex:slot;implicitWidth:158;onActivated:n=>loadSlot(n)}
-            Btn{text:"Сохранить профиль";onClicked:save()}
+            Btn{text:"Save profile";onClicked:save()}
             Txt{text:win.status;Layout.fillWidth:true;Layout.minimumWidth:80;wrapMode:Text.Wrap;maximumLineCount:2;color:sub;font.pixelSize:13}
-            Cap{text:"0.6.0"}
+            Cap{text:"0.7.0"}
         }
     }
     Dialog{
-        id:confirm;modal:true;anchors.centerIn:parent;width:480;title:"Изменить охлаждение Hub V3?"
+        id:confirm;modal:true;anchors.centerIn:parent;width:480;title:"Apply hub fan curve?"
         contentItem:Txt{
             wrapMode:Text.WordWrap;elide:Text.ElideNone
-            text:inputs[cfg.src]+"  /  "+(cfg.src===3?"Проверь подключение кабеля PWM.":fanModes[cfg.mode]+". Оставь сеанс хаба открытым для передачи температур.")+"\n\nНовая команда для прошивки V1.00.01. Проверь обороты после записи. Реакция хаба при потере связи не проверена."
+            text:inputs[cfg.src]+"  /  "+(cfg.src===3?"Check the PWM cable.":fanModes[cfg.mode]+". Keep the hub session open for temperature updates.")+"\n\nExperimental on firmware V1.00.01. Verify RPM after applying. Loss of signal behavior is untested."
         }
         footer:DialogButtonBox{
-            Btn{text:"Отмена";DialogButtonBox.buttonRole:DialogButtonBox.RejectRole}
-            Btn{text:"Отправить";high:true;DialogButtonBox.buttonRole:DialogButtonBox.AcceptRole}
+            Btn{text:"Cancel";DialogButtonBox.buttonRole:DialogButtonBox.RejectRole}
+            Btn{text:"Apply";high:true;DialogButtonBox.buttonRole:DialogButtonBox.AcceptRole}
         }
-        onAccepted:if(hub.running&&rpm!=="—"&&rpm!=="-")hub.send("fan "+cfg.src+" "+cfg.mode+" "+cfg.curve.join(" "))
+        onAccepted:if(opts.fans&&fanSession&&!opts.external&&!releasing&&hub.running&&rpm!=="—"&&rpm!=="-")hub.send("fan "+cfg.src+" "+cfg.mode+" "+cfg.curve.join(" "))
     }
 }

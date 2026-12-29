@@ -4,7 +4,7 @@ set -euo pipefail
 export PATH=/usr/bin:/bin
 umask 077
 cd -- "$(dirname -- "$0")"
-(( EUID != 0 )) || { echo 'Запусти без sudo.' >&2; exit 1; }
+(( EUID != 0 )) || { echo 'Run without sudo.' >&2; exit 1; }
 deb=UsbDisplay_Linux_1.5.2_amd64_20261027.deb
 rev=eb233ced43e6abe3509051621464174a047f3543
 blob=5471819156aefb7186456e536fcf4092f698d4ca
@@ -21,7 +21,7 @@ for src in "./$deb" "../$deb" "$HOME/Downloads/$deb"; do
 done
 fetch() { curl -q --proto '=https' --proto-redir '=https' -fLsS --connect-timeout 8 --max-time 60 --max-filesize 5000000 "$1" -o "$2"; }
 if ! verify "$pkg" "$pkg_sum"; then
-    echo 'Загружаю официальный UsbDisplay 1.5.2 с Gitee, около 1,7 МБ. Установка DEB не выполняется.'
+    echo 'Downloading ArtInChip UsbDisplay 1.5.2 from Gitee (1.7 MB). The DEB will not be installed.'
     if command -v jq >/dev/null && fetch "https://gitee.com/api/v5/repos/artinchip/d215/git/blobs/$blob" "$tmp/blob"; then
         jq -re '.content' "$tmp/blob" | base64 -d > "$pkg" || true
     fi
@@ -30,9 +30,9 @@ if ! verify "$pkg" "$pkg_sum"; then
         fetch "https://gitee.com/artinchip/d215/raw/$ref/$path" "$pkg" || true
     done
 fi
-verify "$pkg" "$pkg_sum" || { echo "Не получен проверенный $deb. Панель не тронута. См. README.md." >&2; exit 1; }
+verify "$pkg" "$pkg_sum" || { echo "Could not verify $deb. See README.md." >&2; exit 1; }
 dpkg-deb --fsys-tarfile "$pkg" | tar -xOf - ./usr/bin/aic-render > "$tmp/renderer"
-verify "$tmp/renderer" "$render_sum" || { echo 'SHA-256 рендера не совпал.' >&2; exit 1; }
+verify "$tmp/renderer" "$render_sum" || { echo 'Renderer SHA-256 mismatch.' >&2; exit 1; }
 chmod 700 "$tmp/renderer"
 mv -fT -- "$tmp/renderer" ./aic-render
 echo 'aic-render 1.5.2 · SHA-256 OK'

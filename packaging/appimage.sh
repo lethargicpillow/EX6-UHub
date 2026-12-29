@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 runtime=$(realpath "${1:?type2 runtime-x86_64}")
-out=$(realpath -m "${2:-EX6-0.6.0-x86_64.AppImage}")
+out=$(realpath -m "${2:-EX6-0.7.0-x86_64.AppImage}")
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 p=$tmp/AppDir

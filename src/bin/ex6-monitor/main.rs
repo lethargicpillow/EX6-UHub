@@ -142,10 +142,8 @@ fn unique(root: &Path) -> Result<PathBuf> {
     let a = find(root);
     match &a[..] {
         [p] => Ok(p.clone()),
-        [] => Err(err("Нет 1f3a:6504 или 33c3:0e05")),
-        _ => Err(err(
-            "Больше одного совместимого устройства. Переключение отменено.",
-        )),
+        [] => Err(err("No 1f3a:6504 or 33c3:0e05 device found")),
+        _ => Err(err("Multiple LCDs detected. Mode change cancelled.")),
     }
 }
 #[derive(Debug)]
@@ -192,7 +190,7 @@ fn block_nodes(p: &Path) -> Vec<String> {
         .filter(|s| s.canonicalize().is_ok_and(|v| v.starts_with(&real)))
         .map(|s| {
             format!(
-                "/dev/{} ({} секторов, ro={})",
+                "/dev/{} ({} sectors, ro={})",
                 name(s),
                 get(s, "size"),
                 get(s, "ro")
@@ -203,7 +201,7 @@ fn block_nodes(p: &Path) -> Vec<String> {
 fn describe(p: &Path) {
     let Some((v, d)) = id(p) else { return };
     info!(
-        "USB {} · {v:04x}:{d:04x} · {} Мбит/с · {} · rev {}",
+        "USB {} · {v:04x}:{d:04x} · {} Mbit/s · {} · rev {}",
         name(p),
         get(p, "speed"),
         get(p, "product"),
@@ -241,7 +239,7 @@ fn describe(p: &Path) {
         }
     }
     for b in block_nodes(p) {
-        info!(" Носитель на порту LCD · {b}")
+        info!(" Storage on LCD port · {b}")
     }
     if let Ok(real) = p.canonicalize() {
         for d in dirs(Path::new("/sys/class/drm")) {
@@ -260,7 +258,7 @@ fn suitable(want: Id, rx: usize, tx: usize) -> bool {
 }
 fn select(p: &Path, want: Id) -> Result<Hid> {
     if id(p) != Some(want) {
-        return Err(err("Неожиданный USB ID"));
+        return Err(err("Unexpected USB ID"));
     }
     let mut all: Vec<_> = interfaces(p)
         .into_iter()
@@ -268,9 +266,7 @@ fn select(p: &Path, want: Id) -> Result<Hid> {
         .flat_map(|i| hids(&i))
         .collect();
     if all.len() != 1 || !suitable(want, all[0].rx, all[0].tx) {
-        return Err(err(
-            "Не найден однозначный HID MI_01 с подходящим Report ID 1",
-        ));
+        return Err(err("Expected a single HID MI_01 with valid report ID 1"));
     }
     Ok(all.remove(0))
 }
@@ -289,7 +285,7 @@ fn connect(p: &Path, want: Id) -> Result<Control> {
     let fd = file.as_raw_fd();
     let mut ident = Identity::default();
     if !file.metadata()?.file_type().is_char_device() {
-        return Err(err("Неверный тип файла"));
+        return Err(err("Invalid device node"));
     }
     // HIDIOCGRAWINFO is an 8-byte write into ident. The checked fd stays open.
     if unsafe { ioctl(fd, 0x80084803, &mut ident as *mut Identity) } < 0 {
@@ -300,10 +296,10 @@ fn connect(p: &Path, want: Id) -> Result<Control> {
         || id(p) != Some(want)
         || Path::new(RAW).join(n).canonicalize()? != h.sys.canonicalize()?
     {
-        return Err(err("Устройство сменилось"));
+        return Err(err("Device changed"));
     }
     if unsafe { flock(fd, 6) } < 0 {
-        return Err(err("LCD занят. Останови EX6 и повтори."));
+        return Err(err("LCD busy. Close the other EX6 session."));
     }
     Ok(Control { file, len: h.tx })
 }
@@ -344,11 +340,11 @@ fn check(c: &mut Control) -> Result<()> {
             return Ok(());
         }
     }
-    Err(err("ProductInfo не подтвердил FDT LCD10-HD V1.0.0.3"))
+    Err(err("ProductInfo did not confirm FDT LCD10-HD V1.0.0.3"))
 }
 fn packet(n: usize, to_monitor: bool) -> Result<Vec<u8>> {
     if !(12..=4096).contains(&n) {
-        return Err(err("Длина отчёта вне диапазона"));
+        return Err(err("Report length out of range"));
     }
     let mut data = vec![0; n];
     data[0] = 1;
@@ -359,9 +355,9 @@ fn packet(n: usize, to_monitor: bool) -> Result<Vec<u8>> {
 }
 fn switch(c: &mut Control, to_monitor: bool) -> Result<()> {
     let data = packet(c.len, to_monitor)?;
-    info!("SetScreenMode({}) · {} байт", data[11], data.len());
+    info!("SetScreenMode({}) · {} bytes", data[11], data.len());
     write_report(&mut c.file, &data)?;
-    info!("HID · отчёт записан, проверяю смену USB ID");
+    info!("HID report sent. Waiting for USB ID change.");
     Ok(())
 }
 // Avoid exit on Ctrl+C while the USB device is being re-enumerated.
@@ -390,12 +386,12 @@ fn wait_for(p: &Path, want: Id) -> Result<()> {
         let current = id(p);
         if prev != Some(current) {
             info!(
-                " +{} мс · USB {} · {}",
+                " +{} ms · USB {} · {}",
                 start.elapsed().as_millis(),
                 name(p),
                 current
                     .map(|(v, d)| format!("{v:04x}:{d:04x}"))
-                    .unwrap_or_else(|| "отключено".into())
+                    .unwrap_or_else(|| "disconnected".into())
             );
             prev = Some(current);
         }
@@ -410,7 +406,7 @@ fn wait_for(p: &Path, want: Id) -> Result<()> {
     }
     describe(p);
     Err(err(format!(
-        "На USB {} не подтверждён {:04x}:{:04x} с MI_01",
+        "USB {} did not return as {:04x}:{:04x} with MI_01",
         name(p),
         want.0,
         want.1
@@ -422,37 +418,37 @@ fn restore(p: &Path, open: Open) -> Result<()> {
     let rc = switch(&mut c, false);
     drop(c);
     if let Err(e) = rc {
-        info!("Запись возврата · {e}. Проверяю USB.")
+        info!("Restore write · {e}. Checking USB.")
     }
     wait_for(p, LCD)?;
     describe(p);
     let mut c = open(p, LCD)?;
     check(&mut c)?;
-    info!("ВОЗВРАТ OK · LCD10-HD готов.");
+    info!("LCD10-HD restored.");
     Ok(())
 }
 fn monitor(p: &Path, open: Open) -> Result<()> {
     let mut c = open(p, LCD)?;
     check(&mut c)?;
-    info!("PHASE Переключение LCD в режим монитора…");
+    info!("PHASE Switching to monitor mode…");
     if STOP.load(Ordering::Relaxed) {
         return Ok(());
     }
     if id(p) != Some(LCD) {
-        return Err(err("Устройство сменилось перед запуском"));
+        return Err(err("Device changed before startup"));
     }
     let rc = switch(&mut c, true);
     drop(c);
     if let Err(e) = rc {
-        info!("Запись переключения · {e}. Проверяю USB.")
+        info!("Switch write · {e}. Checking USB.")
     }
     if let Err(e) = wait_for(p, MON) {
         if id(p) == Some(LCD) {
             let mut c = open(p, LCD)?;
             check(&mut c)?;
-            info!("Исходный режим на месте.");
+            info!("Original mode is still active.");
         } else if id(p) == Some(MON) && select(p, MON).is_ok() {
-            info!("Позднее появление MI_01, возвращаю панель");
+            info!("MI_01 appeared late. Restoring panel.");
             restore(p, open)?;
         }
         return Err(e);
@@ -463,7 +459,7 @@ fn monitor(p: &Path, open: Open) -> Result<()> {
 fn check_port(p: &Path, port: &str, want: Id) -> Result<()> {
     if !valid_port(port) || name(p) != port || id(p) != Some(want) {
         return Err(err(format!(
-            "Ожидается {:04x}:{:04x} на USB {port}. Команда не отправлена.",
+            "Expected {:04x}:{:04x} on USB {port}. No command sent.",
             want.0, want.1
         )));
     }
@@ -478,7 +474,7 @@ fn identity(p: &Path, want: Id) -> Result<()> {
         || !block_nodes(p).is_empty()
     {
         return Err(err(
-            "Проверь модель LCD10-HD rev 0200 и отсутствие томов USB",
+            "Check LCD10-HD rev 0200 and disconnect any LCD storage",
         ));
     }
     Ok(())
@@ -494,11 +490,11 @@ fn ensure_module(port: &str) -> Result<()> {
     if !dir.exists() {
         let k = get(Path::new("/proc/sys/kernel"), "osrelease");
         return Err(err(format!(
-            "DRM не загружен для ядра {k}. Повтори установку EX6 с --install."
+            "DRM unavailable for kernel {k}. Run EX6 with --install again."
         )));
     }
     if get(dir, "ex6_port") != port || counts().is_err() {
-        return Err(err("Модуль занят или загружен для другого порта"));
+        return Err(err("Module busy or loaded for another USB port"));
     }
     Ok(())
 }
@@ -506,7 +502,7 @@ fn counts() -> Result<[u64; 3]> {
     let read = |key| {
         get(Path::new(PARAMS), key)
             .parse::<u64>()
-            .map_err(|_| err("Счётчики DRM недоступны"))
+            .map_err(|_| err("DRM counters unavailable"))
     };
     Ok([read("submitted")?, read("payload_bytes")?, read("failed")?])
 }
@@ -551,7 +547,7 @@ fn stream(p: &Path, base: &Path) -> Result<()> {
         return Ok(());
     }
     identity(p, MON)?;
-    info!("PHASE Ожидание карты DRM…");
+    info!("PHASE Waiting for DRM device…");
     let start = Instant::now();
     let dev = loop {
         if cancelled() {
@@ -561,7 +557,7 @@ fn stream(p: &Path, base: &Path) -> Result<()> {
             break d;
         }
         if start.elapsed().as_secs() >= 12 {
-            return Err(err("Нет доступа к карте DRM. Проверь журнал ядра"));
+            return Err(err("Cannot access DRM device. Check the kernel log."));
         }
         pause(200)
     };
@@ -579,10 +575,10 @@ fn stream(p: &Path, base: &Path) -> Result<()> {
     info!("CARD {}", dev.display());
     while !cancelled() {
         if let Some(status) = renderer.0.try_wait()? {
-            return Err(err(format!("aic-render завершился · {status}")));
+            return Err(err(format!("aic-render exited · {status}")));
         }
         if !dev.exists() || id(p) != Some(MON) {
-            return Err(err("LCD отключён"));
+            return Err(err("LCD disconnected"));
         }
         if last.elapsed().as_secs() >= 2 {
             let now = counts()?;
@@ -603,7 +599,7 @@ fn stream(p: &Path, base: &Path) -> Result<()> {
     Ok(())
 }
 fn back(p: &Path) -> Result<()> {
-    info!("PHASE Возвращаю LCD в режим виджетов…");
+    info!("PHASE Restoring widgets…");
     identity(p, MON)?;
     restore(p, connect)?;
     info!("RESTORED");
@@ -611,7 +607,7 @@ fn back(p: &Path) -> Result<()> {
 }
 fn run() -> Result<()> {
     if unsafe { geteuid() } == 0 {
-        return Err(err("Запусти от пользователя KDE"));
+        return Err(err("Run as your KDE user"));
     }
     let cmd = std::env::args().nth(1).unwrap_or_default();
     if !matches!(cmd.as_str(), "session" | "restore" | "port") {
@@ -620,14 +616,14 @@ fn run() -> Result<()> {
     let p = unique(Path::new(ROOT))?;
     let port = name(&p);
     if cmd == "port" {
-        identity(&p, id(&p).ok_or_else(|| err("Нет LCD"))?)?;
+        identity(&p, id(&p).ok_or_else(|| err("No LCD found"))?)?;
         info!("{port}");
         return Ok(());
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| err("Запусти в KDE"))?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| err("Run in KDE"))?;
     let lock = File::create(PathBuf::from(runtime).join("ex6-drm.lock"))?;
     if unsafe { flock(lock.as_raw_fd(), 6) } < 0 {
-        return Err(err("Уже есть сеанс EX6"));
+        return Err(err("Another EX6 session is active"));
     }
     if Command::new("/usr/bin/pgrep")
         .args(["-x", "aic-render"])
@@ -635,28 +631,28 @@ fn run() -> Result<()> {
         .code()
         != Some(1)
     {
-        return Err(err("Сначала останови работающий aic-render"));
+        return Err(err("Stop the existing aic-render session first"));
     }
     signals()?;
     if cmd == "restore" {
         return back(&p);
     }
-    let initial = id(&p).ok_or_else(|| err("Проверь подключение LCD"))?;
+    let initial = id(&p).ok_or_else(|| err("Check the LCD connection"))?;
     if !matches!(initial, LCD | MON) {
-        return Err(err("Сменилось устройство USB"));
+        return Err(err("USB device changed"));
     }
     identity(&p, initial)?;
     if std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland") {
-        return Err(err("Нужен сеанс Plasma Wayland"));
+        return Err(err("A Plasma Wayland session is required"));
     }
     thread::spawn(|| {
         let mut line = String::new();
         let _ = io::stdin().read_line(&mut line);
         stop(0)
     });
-    let base = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| err("Нет HOME"))?)
+    let base = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| err("HOME is missing"))?)
         .join(".local/lib/phanteks-ex6");
-    info!("PHASE Проверяю aic-render и модуль DRM…");
+    info!("PHASE Checking aic-render and DRM…");
     let hash = Command::new("/usr/bin/sha256sum")
         .arg(base.join("aic-render"))
         .output()?;
@@ -665,7 +661,7 @@ fn run() -> Result<()> {
             .stdout
             .starts_with(b"9b03bd02680bd5d11eef5b4c2f97291dcf3e12c855d5c4d801fd9b008b616357 ")
     {
-        return Err(err("Для установки aic-render повтори установку EX6"));
+        return Err(err("Run the EX6 installer again to set up aic-render"));
     }
     if cancelled() {
         return Ok(());
@@ -680,13 +676,13 @@ fn run() -> Result<()> {
     } else {
         let ctrl = connect(&p, MON)?;
         drop(ctrl);
-        info!("PHASE Монитор уже подключён · запуск рендера…");
+        info!("PHASE Monitor detected. Starting renderer…");
     }
     let result = stream(&p, &base);
     if id(&p) == Some(MON) {
         back(&p)?
     } else if id(&p) != Some(LCD) {
-        return Err(err("LCD пропал. После подключения проверь режим"));
+        return Err(err("LCD disconnected. Check its mode after reconnecting."));
     }
     result
 }

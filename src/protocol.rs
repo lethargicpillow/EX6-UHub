@@ -100,7 +100,18 @@ pub fn config(brightness: u8) -> Frame {
 fn widgets() -> Vec<Frame> {
     layout("cpu,load,gpu", None).unwrap()
 }
+#[cfg(test)]
 pub fn layout(list: &str, colors: Option<&str>) -> std::io::Result<Vec<Frame>> {
+    layout_for(list, colors, None)
+}
+
+// Slot order is defined by the LCD10-HD firmware. Types and coordinates
+// only affect the preview; packet byte 5 selects the hardware layout.
+pub fn layout_for(
+    list: &str,
+    colors: Option<&str>,
+    grid: Option<u8>,
+) -> std::io::Result<Vec<Frame>> {
     use std::io::Error;
     let ids = list
         .split(',')
@@ -116,12 +127,16 @@ pub fn layout(list: &str, colors: Option<&str>) -> std::io::Result<Vec<Frame>> {
             },
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    let count = ids.len() as u8;
-    let layout = match count {
+    const SLOTS: [usize; 10] = [1, 8, 5, 6, 4, 7, 6, 3, 6, 3];
+    let layout = grid.unwrap_or(match ids.len() {
         3 => 10,
         8 => 2,
-        _ => return Err(Error::other("Choose 3 or 8 widgets")),
-    };
+        _ => 0,
+    });
+    if !(1..=10).contains(&layout) || ids.len() != SLOTS[(layout - 1) as usize] {
+        return Err(Error::other("Widget count does not match LCD layout"));
+    }
+    let count = ids.len() as u8;
     let mut accents = [
         0xff38cdfau32,
         0xff5fe6ac,
@@ -268,6 +283,22 @@ mod extended_tests {
         assert_eq!(f[67], 74);
         assert_eq!(&f[93..95], &[22, 16]);
         assert_eq!(&f[100..102], &[63, 84])
+    }
+    #[test]
+    fn all_hardware_layouts() {
+        for (i, n) in [1, 8, 5, 6, 4, 7, 6, 3, 6, 3].into_iter().enumerate() {
+            let list = vec!["cpu"; n].join(",");
+            let id = i as u8 + 1;
+            let frames = layout_for(&list, None, Some(id)).unwrap();
+            assert_eq!(frames.len(), n);
+            for (j, f) in frames.iter().enumerate() {
+                assert_eq!(f[..9], [1, 48, 0, n as u8, j as u8, id, 0, 0, j as u8]);
+            }
+            assert!(layout_for(&(list + ",ram"), None, Some(id)).is_err());
+        }
+        for id in [0, 11, 255] {
+            assert!(layout_for("cpu", None, Some(id)).is_err())
+        }
     }
     #[test]
     fn reject_invalid() {

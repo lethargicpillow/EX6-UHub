@@ -2,7 +2,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 cd -- "$(dirname -- "$0")"
-(( EUID != 0 )) || { echo 'Запусти установку без sudo.' >&2;exit 1; }
+(( EUID != 0 )) || { echo 'Run the installer without sudo.' >&2;exit 1; }
 case "${1:-}" in
   ""|--user-only) ;;
   *) echo 'install.sh [--user-only]' >&2;exit 2;;
@@ -11,8 +11,8 @@ sha256sum --check --quiet SHA256SUMS
 if [[ -n ${EX6_APPIMAGE:-} ]]; then
     missing=$(LD_LIBRARY_PATH="$PWD/lib" ldd ./ex6-ui plugins/platforms/libqwayland-generic.so | awk '/not found/{print $1}' | sort -u)
     if [[ -n $missing ]]; then
-        echo "Не хватает системных библиотек · $missing" >&2
-        echo "Для libproxy.so.1 установи libproxy1v5 и повтори установку." >&2
+        echo "Missing system libraries · $missing" >&2
+        echo "For libproxy.so.1 install libproxy1v5 and retry." >&2
         exit 1
     fi
 fi
@@ -23,7 +23,7 @@ kernel=$(uname -r)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 if pgrep -u "$UID" -x ex6-ui >/dev/null || pgrep -x aic-render >/dev/null;then
-    echo 'Заверши EX6 через трей и останови ex6-native клавишей Enter перед установкой.' >&2
+    echo 'Quit EX6 from the tray and stop ex6-native with Enter before installing.' >&2
     exit 1
 fi
 install -d "$app" "$apps" "$app/ui"
@@ -56,24 +56,24 @@ for r in "$app/aic-render" "$HOME/Downloads/ex6-native-0.1.0/aic-render" "$PWD/a
         break
     fi
 done
-"$app/get-render" || echo 'Виджеты и подсветка доступны. Для монитора повтори установку с доступом к Gitee.'
+"$app/get-render" || echo 'Widgets and lighting are available. Retry with Gitee access for monitor mode.'
 if [[ ${1:-} != --user-only ]];then
-    echo 'Установка доступа к HID для активного сеанса KDE'
+    echo 'Installing HID access for the active KDE session'
     cp packaging/70-phanteks-ex6.rules "$tmp/"
     sudo install -m644 "$tmp/70-phanteks-ex6.rules" /etc/udev/rules.d/
     sudo udevadm control --reload-rules
     for node in /sys/class/hidraw/hidraw*;do
         [[ -r "$node/device/uevent" ]] || continue
         if grep -Eiq '^HID_ID=0003:(00001F3A:00006504|00000416:0000737F|000033C3:00000E05)$' "$node/device/uevent";then
-            sudo udevadm trigger --settle --action=add "$node" || echo 'Для применения правила перезагрузи ПК.'
+            sudo udevadm trigger --settle --action=add "$node" || echo 'Reboot to apply the rule.'
         fi
     done
-    port=$(./ex6-monitor port) || { echo 'Подключи LCD10-HD и повтори установку для DRM.' >&2;exit 1; }
+    port=$(./ex6-monitor port) || { echo 'Connect LCD10-HD and retry the DRM installation.' >&2;exit 1; }
     [[ $port =~ ^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,3})*$ ]] || exit 1
     ko=modules/$kernel/aic_drm_ud.ko
     if [[ ! -e $ko ]];then
         [[ -d /lib/modules/$kernel/build && -x /usr/bin/make ]] || {
-            echo "Нужны заголовки ядра. Выполни sudo apt install build-essential linux-headers-$kernel и повтори установку." >&2;exit 1;
+            echo "Missing headers. Run sudo apt install build-essential linux-headers-$kernel and retry." >&2;exit 1;
         }
         cp -r driver/. "$tmp/"
         make -C "/lib/modules/$kernel/build" M="$tmp" -j4 modules
@@ -81,10 +81,10 @@ if [[ ${1:-} != --user-only ]];then
         cp "$ko" "$tmp/"
     fi
     ko=$tmp/aic_drm_ud.ko
-    [[ $(modinfo -F vermagic "$ko" | cut -d' ' -f1) == "$kernel" ]] || { echo 'vermagic не совпадает.' >&2;exit 1; }
+    [[ $(modinfo -F vermagic "$ko" | cut -d' ' -f1) == "$kernel" ]] || { echo 'Kernel version mismatch.' >&2;exit 1; }
     if [[ -z $(modinfo -F signer "$ko") ]];then
         if grep -Eq '\[(integrity|confidentiality)\]' /sys/kernel/security/lockdown 2>/dev/null || { command -v mokutil >/dev/null && LC_ALL=C mokutil --sb-state 2>/dev/null | grep -q '^SecureBoot enabled'; };then
-            echo 'Нужна доверенная подпись модуля для Secure Boot. Настройки загрузки не менялись.' >&2;exit 1
+            echo 'Secure Boot requires a trusted module signature. Boot settings were not changed.' >&2;exit 1
         fi
     fi
     sed "s/@PORT@/$port/" packaging/phanteks-ex6-drm.service > "$tmp/phanteks-ex6-drm.service"
@@ -94,8 +94,8 @@ if [[ ${1:-} != --user-only ]];then
     sudo systemctl enable phanteks-ex6-drm.service
     if [[ ! -d /sys/module/aic_drm_ud ]];then sudo systemctl restart phanteks-ex6-drm.service;fi
     if [[ ! -r /sys/module/aic_drm_ud/parameters/ex6_port || $(cat /sys/module/aic_drm_ud/parameters/ex6_port) != "$port" ]];then
-        echo 'Не подтверждён порт модуля. Перезагрузи ПК и проверь systemctl status phanteks-ex6-drm.' >&2;exit 1
+        echo 'Could not confirm the USB port. Reboot and check systemctl status phanteks-ex6-drm.' >&2;exit 1
     fi
-    echo "DRM · $kernel · USB $port · готов"
+    echo "DRM · $kernel · USB $port · ready"
 fi
-echo "Готово. Запуск из меню KDE — Phanteks EX6 Max или $app/start"
+echo "Installed. Open Phanteks EX6 Max from KDE or run $app/start"

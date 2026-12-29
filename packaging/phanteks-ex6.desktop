@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Phanteks EX6 Max
-Comment=LCD10-HD и NexLinq Hub V3
+Comment=LCD10-HD and NexLinq Hub V3
 Exec=ex6-ui
 Icon=phanteks-ex6
 Categories=Settings;HardwareSettings;

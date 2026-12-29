@@ -10,7 +10,7 @@ cat >ex6 <<'MOCK'
 echo "$*" >>"$HOME/calls"
 case "$1" in
 watch) echo 'STAT 38 47 27 9 23.7 64 0 965 0 0 2880 - - 1 1'; exec sleep 15;;
-control) echo 'HUB 1140 33 0';while read -r line;do echo "hub $line">>"$HOME/calls";[[ $line == quit ]] && exit 0;done;;
+control|control-fans) echo 'HUB 1140 33 0';while read -r line;do echo "hub $line">>"$HOME/calls";[[ $line == quit ]] && exit 0;done;;
 dashboard) echo 'Layout sent, brightness 70%';exec sleep 20;;
 esac
 MOCK
@@ -31,22 +31,41 @@ Timer{
   onTriggered:{
     console.log("STEP",step,win.status,phase,rate,readings,win.visible)
     switch(step++){
-     case 0:option("auto",true);option("delay",0);option("display",2);option("hub",2);save();light();dashboard();break
-     case 1:startMonitor();break
-     case 2:monitor.stop();break
-     case 3:tab=1;break
-     case 4:tab=2;confirm.open();break
-     case 5:confirm.reject();endSession();break
+     case 0:
+       if(opts.fans||opts.external)Qt.exit(11)
+       change("grid",5);option("auto",true);option("delay",0);option("display",2);option("hub",2)
+       saveName("fan1","Radiator");save();light();dashboard();break
+     case 1:chooseMonitor();break
+     case 2:chooseWidgets();break
+     case 3:tab=1;setExternal(true);break
+     case 4:
+       if(hub.running||!opts.external)Qt.exit(12)
+       light();desktop.action("lighting");openFan();break
+     case 5:
+       if(hub.running)Qt.exit(13)
+       setExternal(false);tab=2;openFan();break
+     case 6:
+       if(hub.running)Qt.exit(14)
+       setFans(true);openFan();break
+     case 7:
+       if(!fanSession||!hub.running)Qt.exit(15)
+       setFans(false);break
+     case 8:
+       if(hub.running||opts.fans)Qt.exit(16)
+       setExternal(true);endSession();break
     }
   }
 }
 }
 QML
-timeout -k 2 7 ./ex6-ui
+timeout -k 2 10 ./ex6-ui
 cat config/autostart/* calls
 grep -q 'mon quit' calls
 test "$(grep -c ^dashboard calls)" = 2
-! grep -q '^hub fan ' calls
+if grep -q '^hub fan ' calls;then exit 1;fi
+test "$(grep -c '^dashboard --layout 5 --widgets cpu,load,gpu,cpu-load ' calls)" = 2
+test "$(grep -c '^control-fans$' calls)" = 1
+test "$(grep -c '^hub quit' calls)" = 2
 sed -i '/^Timer{$/,$d' ui/Main.qml
 echo '}' >>ui/Main.qml
 ./ex6-ui --autostart &
@@ -57,5 +76,7 @@ kill -TERM "$pid"
 wait "$pid"
 cat calls
 test "$(grep -c '^mon quit' calls)" = 2
-test "$(grep -c '^hub sync' calls)" = 2
+test "$(grep -c '^hub sync' calls)" = 1
+test "$(grep -c '^control' calls)" = 2
+grep -q Radiator config/phanteks-ex6/ex6-ui.conf
 echo 'GUI TEST OK'

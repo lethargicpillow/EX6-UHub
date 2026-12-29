@@ -1,7 +1,7 @@
 // PortMaster.SetPortData, Hub V3 port 0. No automatic application.
 use std::io;
 pub fn report(line: &str) -> io::Result<[u8; 64]> {
-    let invalid = || io::Error::other("Проверь источник и пять точек кривой");
+    let invalid = || io::Error::other("Check the input and the five curve points");
     let fields = line
         .split_whitespace()
         .map(|v| v.parse::<u8>().map_err(|_| invalid()))

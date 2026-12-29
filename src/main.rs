@@ -5,7 +5,7 @@ mod hid;
 mod hub;
 mod lighting;
 mod media;
-mod openrgb;
+
 mod protocol;
 mod sensors;
 
@@ -15,15 +15,14 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-const HELP: &str = "ex6 0.6.0 • Phanteks EX6 Max
+const HELP: &str = "ex6 0.7.0 • Phanteks EX6 Max
   ex6 scan | info | sensors | live
   ex6 dashboard [--brightness 10..100] [--widgets cpu,load,gpu]
       [--colors 38CDFA,5FE6AC,FFA45E] [--background 0A111B | --image FILE]
   ex6-monitor session | restore
-  ex6 openrgb [brightness]
   ex6 light ZONE RRGGBB|off|board|rainbow|breathe:RRGGBB [0..100]
   ex6 preview-light ZONE EFFECT [0..100]    No USB
-Widgets: 3 or 8 entries from cpu, cpu-load, gpu, load, ram, fan1..fan7.
+Widgets: --layout 1..10 selects 1/8/5/6/4/7/6/3/6/3 slots respectively. Select entries from cpu, cpu-load, gpu, load, ram, fan1..fan7.
 Zones: all, sync, fans, bars, top, middle, bottom. Ctrl+C stops streaming.";
 fn pause(ms: u64) {
     thread::sleep(Duration::from_millis(ms))
@@ -42,6 +41,7 @@ fn run() -> io::Result<()> {
     let mut brightness = 70;
     let mut widgets = "cpu,load,gpu".to_string();
     let mut colors = None;
+    let mut grid = None;
     let mut image = None;
     let mut background = None;
 
@@ -54,7 +54,9 @@ fn run() -> io::Result<()> {
             println!("ex6 {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        "control" => return hub::run(&usb()?, &[], true, None),
+        "control" | "control-fans" if args.next().is_none() => {
+            return hub::run(&usb()?, &[], true, cmd == "control-fans")
+        }
         "watch" => {
             let mut reader = sensors::SystemReader::new();
             let mut hw = sensors::Sensors::new().ok();
@@ -95,13 +97,6 @@ fn run() -> io::Result<()> {
                 pause(1000);
             }
         }
-        "openrgb" => {
-            let level = level(&args.next().unwrap_or_else(|| "70".into()), 0)?;
-            if args.next().is_some() {
-                return Err(error());
-            }
-            return hub::run(&usb()?, &[], true, Some(level));
-        }
         "light" | "light-session" | "preview-light" => {
             let zone = args.next().ok_or_else(error)?;
             let value = args.next().ok_or_else(error)?;
@@ -116,7 +111,7 @@ fn run() -> io::Result<()> {
                 }
                 return Ok(());
             }
-            return hub::run(&usb()?, &frames, cmd == "light-session", None);
+            return hub::run(&usb()?, &frames, cmd == "light-session", false);
         }
         "dashboard" => {
             while let Some(k) = args.next() {
@@ -125,6 +120,7 @@ fn run() -> io::Result<()> {
                     "--brightness" => brightness = level(&value, 10)?,
                     "--colors" => colors = Some(value),
                     "--widgets" => widgets = value,
+                    "--layout" => grid = Some(value.parse::<u8>().map_err(|_| error())?),
                     "--background" if image.is_none() => background = Some(lighting::rgb(&value)?),
                     "--image" if background.is_none() => image = Some(value),
                     _ => return Err(error()),
@@ -141,7 +137,7 @@ fn run() -> io::Result<()> {
     if cmd == "info" {
         return hid::info(&usb()?);
     }
-    let mut frames = protocol::layout(&widgets, colors.as_deref())?;
+    let mut frames = protocol::layout_for(&widgets, colors.as_deref(), grid)?;
     let mut cfg = protocol::config(brightness);
     if let Some(rgb) = background {
         cfg[17..20].copy_from_slice(&rgb)

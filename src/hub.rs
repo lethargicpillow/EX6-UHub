@@ -53,7 +53,7 @@ impl Session {
             put(&mut self.file, f)?;
             thread::sleep(Duration::from_millis(20));
         }
-        println!("Подсветка отправлена · зон {} · сеанс открыт", frames.len());
+        println!("Lighting applied to {} zone(s)", frames.len());
         Ok(())
     }
     fn drain(&mut self) -> io::Result<Option<(bool, u16, u8)>> {
@@ -78,7 +78,7 @@ pub fn run(
     nodes: &[hid::Node],
     initial: &[[u8; 64]],
     interactive: bool,
-    sdk: Option<u8>,
+    fan_access: bool,
 ) -> io::Result<()> {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
@@ -107,20 +107,12 @@ pub fn run(
     }
     println!("Hub V3 · {name}");
     thread::sleep(Duration::from_millis(200));
-    let mut bridge = if let Some(bright) = sdk {
-        Some((crate::openrgb::Bridge::start()?, bright))
-    } else {
-        if !initial.is_empty() {
-            hub.apply(initial)?;
-        }
-        None
-    };
-    let mut enabled = bridge.is_some();
-    let mut previous = [None; 4];
-    let mut first_color = true;
+    if !initial.is_empty() {
+        hub.apply(initial)?;
+    }
     let (tx, rx) = mpsc::channel::<String>();
     let sender = tx.clone();
-    if interactive && (sdk.is_none() || std::env::var_os("EX6_GUI").is_some()) {
+    if interactive {
         thread::spawn(move || {
             for l in io::stdin().lock().lines().map_while(Result::ok) {
                 if sender.send(l).is_err() {
@@ -143,40 +135,26 @@ pub fn run(
             misses += 1;
             if misses == 5 {
                 println!("HUB - - -");
-                println!("Hub V3 · нет ответов 0xCC за 5 опросов")
+                println!("Hub V3 · no replies after five polls")
             }
         }
         if let Some((board, rpm, pwm)) = hub.drain()? {
             println!("HUB {rpm} {pwm} {}", board as u8);
-            if (first && sdk.is_none()) || misses >= 5 {
-                println!("Hub V3 отвечает · {rpm} RPM · PWM {pwm}% · источник платы {board}");
+            if first || misses >= 5 {
+                println!("Hub V3 online · {rpm} RPM · PWM {pwm}% · board input {board}");
                 first = false;
             }
             misses = 0;
         }
-        if let Some((ref device, brightness)) = bridge.as_ref().filter(|_| enabled) {
-            let mut changed = false;
-            for f in device.pending(*brightness)? {
-                let i = (f[6] & 3) as usize;
-                if previous[i] != Some(f) {
-                    put(&mut hub.file, &f)?;
-                    previous[i] = Some(f);
-                    changed = true;
-                    thread::sleep(Duration::from_millis(20))
-                }
-            }
-            if changed && first_color {
-                println!("OpenRGB · первый цвет отправлен на Hub V3");
-                first_color = false
-            }
-        }
-        if let Ok(line) =
-            rx.recv_timeout(Duration::from_millis(if sdk.is_some() { 100 } else { 70 }))
-        {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(70)) {
             if line == "quit" {
                 break;
             }
             if let Some(curve) = line.strip_prefix("fan ") {
+                if !fan_access {
+                    println!("Fan control is disabled");
+                    continue;
+                }
                 match crate::fan::report(curve) {
                     Ok(packet)
                         if name.split_whitespace().last() == Some("V1.00.01")
@@ -184,37 +162,11 @@ pub fn run(
                             && misses < 5 =>
                     {
                         put(&mut hub.file, &packet)?;
-                        println!("Кривая отправлена · проверь обороты Hub");
+                        println!("Curve sent. Verify the hub RPM.");
                     }
-                    Ok(_) => println!("Нет связи или другая прошивка · запись PWM отменена"),
+                    Ok(_) => println!("PWM blocked. Check the hub connection and firmware."),
                     Err(e) => println!("PWM · {e}"),
                 }
-                continue;
-            }
-            if let Some(level) = line.strip_prefix("sdk ") {
-                if let Ok(n) = crate::level(level, 0) {
-                    if bridge.is_none() {
-                        match crate::openrgb::Bridge::start() {
-                            Ok(d) => bridge = Some((d, n)),
-                            Err(e) => {
-                                println!("OpenRGB · {e}");
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some((_, ref mut b)) = bridge {
-                        *b = n;
-                    }
-                    enabled = true;
-                    previous = [None; 4];
-                    first_color = true;
-                    println!("SDK ON");
-                }
-                continue;
-            }
-            if line == "manual" {
-                enabled = false;
-                println!("SDK OFF");
                 continue;
             }
             let mut parts = line.split_whitespace();
@@ -225,10 +177,6 @@ pub fn run(
             ) {
                 match lighting::reports(zone, effect, level) {
                     Ok(v) => {
-                        if enabled {
-                            enabled = false;
-                            println!("SDK OFF");
-                        }
                         hub.apply(&v)?;
                     }
                     Err(e) => println!("LED · {e}"),
