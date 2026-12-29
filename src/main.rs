@@ -15,12 +15,12 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-const HELP: &str = "ex6 0.7.0 • Phanteks EX6 Max
+const HELP: &str = "ex6 0.7.1 • Phanteks EX6 Max
   ex6 scan | info | sensors | live
   ex6 dashboard [--brightness 10..100] [--widgets cpu,load,gpu]
       [--colors 38CDFA,5FE6AC,FFA45E] [--background 0A111B | --image FILE]
   ex6-monitor session | restore
-  ex6 light ZONE RRGGBB|off|board|rainbow|breathe:RRGGBB [0..100]
+  Hub sessions require explicit guarded fan control. Legacy lighting sessions are disabled.
   ex6 preview-light ZONE EFFECT [0..100]    No USB
 Widgets: --layout 1..10 selects 1/8/5/6/4/7/6/3/6/3 slots respectively. Select entries from cpu, cpu-load, gpu, load, ram, fan1..fan7.
 Zones: all, sync, fans, bars, top, middle, bottom. Ctrl+C stops streaming.";
@@ -54,19 +54,28 @@ fn run() -> io::Result<()> {
             println!("ex6 {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        "control" | "control-fans" if args.next().is_none() => {
-            return hub::run(&usb()?, &[], true, cmd == "control-fans")
+        "control-fans" => {
+            let curve = fan::Curve::parse(&args.collect::<Vec<_>>().join(" "))?;
+            return hub::run(&usb()?, curve);
+        }
+        "control" | "light" | "light-session" | "sdk" => {
+            return Err(io::Error::other(
+                "Unsafe hub session blocked. Use Fans in EX6 to start guarded control.",
+            ))
         }
         "watch" => {
             let mut reader = sensors::SystemReader::new();
-            let mut hw = sensors::Sensors::new().ok();
+            let hw = sensors::GpuReader::spawn();
             loop {
                 let t = reader.sample();
-                let temp = hw
-                    .as_mut()
-                    .and_then(|h| h.sample().ok())
-                    .map(|v| format!("{} {} {}", v.cpu, v.gpu, v.load))
-                    .unwrap_or_else(|| "- - -".into());
+                let cpu = sensors::package()
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".into());
+                let gpu = hw
+                    .read()
+                    .map(|(t, l)| format!("{t} {l}"))
+                    .unwrap_or_else(|| "- -".into());
+                let temp = format!("{cpu} {gpu}");
                 let fans = t
                     .fans
                     .map(|n| n.map(|v| v.to_string()).unwrap_or_else(|| "-".into()))
@@ -97,7 +106,7 @@ fn run() -> io::Result<()> {
                 pause(1000);
             }
         }
-        "light" | "light-session" | "preview-light" => {
+        "preview-light" => {
             let zone = args.next().ok_or_else(error)?;
             let value = args.next().ok_or_else(error)?;
             let brightness = level(&args.next().unwrap_or_else(|| "70".into()), 0)?;
@@ -105,13 +114,10 @@ fn run() -> io::Result<()> {
                 return Err(error());
             }
             let frames = lighting::reports(&zone, &value, brightness)?;
-            if cmd == "preview-light" {
-                for f in frames {
-                    println!("{f:02x?}")
-                }
-                return Ok(());
+            for f in frames {
+                println!("{f:02x?}")
             }
-            return hub::run(&usb()?, &frames, cmd == "light-session", false);
+            return Ok(());
         }
         "dashboard" => {
             while let Some(k) = args.next() {

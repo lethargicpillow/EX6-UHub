@@ -45,7 +45,13 @@ ApplicationWindow {
     readonly property var names: ["Default","Gaming","Night","Work","Custom"]
     readonly property var source: ["cpu","gpu","load","cpu-load","ram","fan1","fan2","fan3","fan4","fan5","fan6","fan7"]
     readonly property var labels:["CPU temperature","GPU temperature","GPU load","CPU load","Memory"].concat([1,2,3,4,5,6,7].map(n=>shortName("fan"+n,"Board FAN "+n)))
-    readonly property var curves: [[0,20,50,25,75,50,90,100,100,100],[0,30,50,40,70,60,90,100,100,100],[0,60,50,60,75,75,90,100,100,100]]
+    readonly property var curves: [[0,40,45,45,65,70,80,100,100,100],[0,45,45,55,65,80,80,100,100,100],[0,60,45,70,65,90,80,100,100,100]]
+    function migrate(x){
+        if(!x.curve || x.curve.length!==10 || x.curve[1]<40 || x.curve[6]!==80 || x.curve[7]!==100){
+            x.curve=curves[x.mode<3?x.mode:1].slice()
+        }
+        return x
+    }
     readonly property var presetNames: ["Ocean","Lava","Aurora","Arctic","Sakura","Sunset","Forest","Synthwave"]
     readonly property var presets: ["041031,102986,0669F4,00DDF0,4AFFBF,00A7AF,1642AA,0A1945","34101C,780512,CE2406,FF5708,FFBA29,FFE2A0,FF8210,B32300","4505B5,D017D4,FF3270,FF9233,642CFF","E0F6FF,71BAFF,1755CC","FFE4EF,FF99AE,FC5698,B32D88","FF3520,FF7611,FECA45,F72F88,8715D5","063A30,118968,3AF79B,C9FF93","11004A,6501F2,ED00F1,00EFFF"]
     readonly property var zoneKeys: ["fans","top","middle","bottom"]
@@ -74,7 +80,7 @@ ApplicationWindow {
         if(desktop.save(JSON.stringify({slot:slot,bank:x}))){bank=x;status="Profile “"+names[slot]+"” saved"}else status="Could not save profile"
     }
     function loadSlot(i){
-        slot=i;cfg=bank[i]?clone(bank[i]):fresh()
+        slot=i;cfg=bank[i]?migrate(clone(bank[i])):fresh()
         status=(bank[i]?"Profile loaded":"Empty slot · defaults loaded")+" · settings have not been applied"
     }
     function startMonitor(){
@@ -118,7 +124,20 @@ ApplicationWindow {
     }
     property bool fanSession:false
     property bool releasing:false
-    property bool armNext:false
+    property string guardState:""
+    property string targetDuty:"—"
+    property string guardError:""
+    property bool controlReady:fanSession&&hub.running&&!releasing&&guardState==="Tracking"&&opts.fans&&!opts.external
+    readonly property string protection:guardError || ({
+        Spinup:"Checking full speed before applying the curve…",
+        Hot:"High temperature · 100% requested. Waiting for 10 s at 70 °C or below.",
+        Manual:"100% requested · release the hub to exit full speed.",
+        Fault:"Cooling fault · 100% requested. Check RPM and cooling immediately."
+    }[guardState]||"")
+    function alarm(message){
+        if(!closingApp){desktop.alert(message);reveal()}
+    }
+
 
     property var aliases:({})
     property bool ccBusy:false
@@ -160,29 +179,27 @@ ApplicationWindow {
         function onApplied(){ccBusy=false;status="CoolerControl accepted the selected profile"}
     }
     function releaseHub(){
-        armNext=false;startHub=false
+        guardState=""
         if(hub.running&&!releasing){releasing=true;hub.stop()}
     }
     function setExternal(v){
-        if(v)releaseHub()
+        if(v){releaseHub();disconnectCooler()}
         option("external",v)
-        desktop.externalLighting(opts.external)
         if(opts.external){status=releasing?"Releasing Hub V3…":"Hub V3 released"}
     }
     function setFans(v){
-        if(!v){disconnectCooler();if(fanSession||armNext)releaseHub()}
+        if(!v){if(fanSession)releaseHub();disconnectCooler()}
         option("fans",v)
     }
+    function curveArgs(){return [cfg.src,cfg.mode].concat(cfg.curve).map(v=>String(v))}
     function openFan(){
-        if(!opts.fans||opts.external||releasing||closingApp)return
-        startHub=false
-        if(hub.running){releasing=true;armNext=true;hub.stop();return}
-        fanSession=true;hub.start(["control-fans"])
+        if(!opts.fans||opts.external||releasing||closingApp||hub.running||!hubPresent)return
+        guardError="";guardState="Spinup";fanSession=true
+        status="Starting protected fan control…"
+        hub.start(["control-fans"].concat(curveArgs()))
     }
     function command(v){
-        if(opts.external||releasing||closingApp||!v)return
-        startHub=false
-        if(!hub.running){fanSession=false;hub.start(["control"])}
+        if(!controlReady||closingApp||!v){status="Start protected control in Fans first";return}
         hub.send(v)
     }
     function spec(z){
@@ -197,7 +214,6 @@ ApplicationWindow {
     property bool forceQuit:false
     property bool waitTray:false
     property bool startLCD:false
-    property bool startHub:false
     property int retries:0
     property bool requestedWidgets:false
     function reveal(){
@@ -217,7 +233,7 @@ ApplicationWindow {
     }
     function endSession(){
         forceQuit=true;closingApp=true;resumeWidgets=false;reconnect=false
-        startLCD=false;startHub=false
+        startLCD=false
         if(monitor.running){stopping=true;monitor.stop();status="Restoring widgets…"}
         else Qt.quit()
     }
@@ -228,15 +244,15 @@ ApplicationWindow {
         }catch(e){}
         try{let a=JSON.parse(desktop.fanNames());if(a)aliases=a}catch(e){}
         let o=clone(opts);o.auto=desktop.automatic()
-        if(o.hub===3){o.external=true;o.hub=0}
-        if(o.hub===1)o.hub=0
-        opts=o;desktop.externalLighting(o.external)
+        if(o.hub===3)o.external=true
+        o.hub=0; o.fans=false
+        opts=o
         desktop.setTray(opts.tray)
         waitTray=opts.tray&&opts.hide
         if(!waitTray)win.show()
         else if(!desktop.trayReady)trayGrace.start()
-        startLCD=opts.display>0;startHub=opts.hub===2&&!opts.external
-        if(startLCD||startHub){initialDelay.interval=opts.delay*1000+300;initialDelay.start()}
+        startLCD=opts.display>0
+        if(startLCD){initialDelay.interval=opts.delay*1000+300;initialDelay.start()}
     }
     Timer{id:trayGrace;interval:12000;onTriggered:if(waitTray&&!desktop.trayReady)reveal()}
     Timer{id:initialDelay;onTriggered:retry.start()}
@@ -248,15 +264,11 @@ ApplicationWindow {
                 if(opts.display===1)chooseWidgets()
                 if(opts.display===2)chooseMonitor()
             }
-            if(startHub&&hubPresent&&!hub.running){
-                startHub=false
-                if(opts.hub===2&&!opts.external)light()
-            }
             if(++retries>=30){
-                if(startLCD||startHub)status="Startup timed out. Check the devices and LCD mode."
-                startLCD=false;startHub=false
+                if(startLCD)status="Startup timed out. Check the devices and LCD mode."
+                startLCD=false
             }
-            if(!startLCD&&!startHub)stop()
+            if(!startLCD)stop()
         }
     }
     onVisibilityChanged:if(win.visibility===Window.Minimized&&opts.mini&&desktop.trayReady&&!closingApp)Qt.callLater(function(){win.hide()})
@@ -270,7 +282,6 @@ ApplicationWindow {
             if(op==="quit"){endSession();return}
             if(closingApp)return
             if(op==="show"||op==="settings"){if(op==="settings")tab=3;reveal()}
-            if(op==="lighting")light()
             if(op==="monitor"&&lcdType>0)chooseMonitor()
             if(op==="widgets")chooseWidgets()
         }
@@ -279,7 +290,7 @@ ApplicationWindow {
         if(!shot){
             try{
                 let p=JSON.parse(desktop.load())
-                if(p.bank.length===5&&p.slot>=0&&p.slot<5){bank=p.bank;slot=p.slot;if(bank[slot])cfg=clone(bank[slot])}
+                if(p.bank.length===5&&p.slot>=0&&p.slot<5){bank=p.bank;slot=p.slot;if(bank[slot])cfg=migrate(clone(bank[slot]))}
             }catch(e){}
             telemetry.start(["watch"]);beginStartup()
         }
@@ -335,13 +346,22 @@ ApplicationWindow {
         target:hub
         function onLine(s){
             if(s.startsWith("HUB ")){
-                let a=s.split(" ");rpm=a[1];pwm=a[2];upstream=a[3]==="1"?"Board":a[3]==="0"?"Hub":"—"
-            }else if(!s.startsWith("Hub V3 online"))status=s
+                let a=s.split(" ");rpm=a[1];pwm=a[2];upstream=a[3]==="1"?"Board":"Hub";targetDuty=a[4]
+            }else if(s.startsWith("GUARD ")&&!releasing){
+                guardState=s.split(" ")[1]
+                status=guardState==="Tracking"?"Fan supervision active":protection
+                if(["Hot","Fault"].includes(guardState))alarm(protection)
+            }else if(s.startsWith("ex6:")){guardError=s;status=s}
+            else if(!s.startsWith("Cooling ·"))status=s
         }
         function onDone(ok){
-            rpm="—";pwm="—";upstream="—";fanSession=false;releasing=false
-            if(opts.external)status="Hub V3 released"
-            if(armNext){armNext=false;Qt.callLater(openFan)}
+            rpm="—";pwm="—";upstream="—";targetDuty="—";guardState=""
+            let requested=releasing||closingApp
+            fanSession=false;releasing=false
+            if(!ok||!requested){
+                if(!guardError)guardError="Hub control stopped unexpectedly. Check fan RPM and motherboard control now."
+                status=guardError;alarm(guardError)
+            }else status="Hub session closed. Check external fan control."
         }
     }
     component Txt: Text{
@@ -505,6 +525,16 @@ ApplicationWindow {
                         }
     ColumnLayout{
         anchors.fill:parent;spacing:0
+        Rectangle{
+            visible:protection!=="";color:guardState==="Spinup"?"#184245":"#772c29"
+            Layout.fillWidth:true;implicitHeight:Math.max(52,warning.implicitHeight+20)
+            RowLayout{
+                anchors.fill:parent;anchors.leftMargin:16;anchors.rightMargin:16
+                Note{id:warning;text:protection;color:"white";font.bold:true}
+                Btn{visible:guardError!==""&&!hub.running;text:"Dismiss";onClicked:guardError=""}
+                Btn{visible:fanSession;enabled:!releasing;text:"Release hub";onClicked:releaseHub()}
+            }
+        }
         RowLayout{
             Layout.fillWidth:true;Layout.preferredHeight:72;Layout.leftMargin:22;Layout.rightMargin:22;spacing:12
             RowLayout{
@@ -573,6 +603,7 @@ ApplicationWindow {
                                 Txt{text:parent.present?(index===0?"USB":lcdType===1?"HID":"DRM"):"—";color:sub;font.pixelSize:12}
                             }
                         }
+                        Btn{Layout.fillWidth:true;visible:fanSession;enabled:!releasing;text:"Full speed · 100%";onClicked:hub.send("full")}
                         Btn{Layout.fillWidth:true;visible:hub.running&&!opts.external;enabled:!releasing;text:"Release hub";onClicked:releaseHub()}
                     }
                 }
@@ -698,6 +729,7 @@ ApplicationWindow {
                             Txt{text:"OpenRGB integration";font.pixelSize:19;font.bold:true;Layout.fillWidth:true}
                             Toggle{checked:opts.external;enabled:!releasing;onClicked:setExternal(checked)}
                         }
+                        Note{visible:!opts.external&&!controlReady;text:"Lighting requires a supervised hub session. Start it in Fans or use external lighting."}
                     }
                     Panel{
                         visible:tab===1&&!opts.external
@@ -707,7 +739,7 @@ ApplicationWindow {
                             Txt{text:"Lighting";font.pixelSize:22;font.bold:true;Layout.fillWidth:true}
                             Btn{text:"Sync all";chosen:cfg.sync;onClicked:change("sync",true)}
                             Btn{text:"By zone";chosen:!cfg.sync;onClicked:change("sync",false)}
-                            Btn{text:"Apply";high:true;onClicked:light()}
+                            Btn{text:"Apply";high:true;enabled:controlReady;onClicked:light()}
                         }
                         GridLayout{
                             Layout.fillWidth:true;columns:width>695?4:2;columnSpacing:9;rowSpacing:9
@@ -788,8 +820,10 @@ ApplicationWindow {
                             Layout.fillWidth:true
                             Txt{text:"Fan control";font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
                             Cap{text:opts.fans?"ENABLED":"EXTERNAL"}
-                            Toggle{checked:opts.fans;enabled:!releasing&&!ccBusy;onClicked:setFans(checked)}
+                            Toggle{checked:opts.fans;enabled:!releasing;onClicked:setFans(checked)}
                         }
+                        Note{visible:opts.external;text:"External lighting owns the hub. EX6 does not control hub fans."}
+                        Note{visible:!opts.fans&&!opts.external;text:"EX6 is not controlling the hub. Fan control starts disabled at every launch."}
                         Rule{}
                         Cap{visible:!ccReady||!opts.external;text:"CHANNEL NAMES"}
                         Repeater{
@@ -880,11 +914,13 @@ ApplicationWindow {
                                 Cap{text:"NEXLINQ HUB V3    /    PORT 1"}
                                 Txt{text:shortName("hub","Hub fans");font.pixelSize:21;font.bold:true;Layout.fillWidth:true}
                             }
-                            Btn{text:fanSession?"Release hub":"Connect hub";enabled:!releasing;onClicked:fanSession?releaseHub():openFan()}
-                            Btn{text:"Apply curve";high:true;enabled:fanSession&&!releasing&&hub.running&&rpm!=="—"&&rpm!=="-";onClicked:confirm.open()}
+                            Btn{text:fanSession?"Release hub":"Connect hub";enabled:!releasing;onClicked:fanSession?releaseHub():confirm.open()}
+                            Btn{text:"Apply curve";high:true;enabled:controlReady;onClicked:confirm.open()}
                         }
                         ColumnLayout{
-                            visible:fanSession;Layout.fillWidth:true;spacing:12
+                            Layout.fillWidth:true;spacing:12
+                        Note{color:accent;text:"CPU or GPU ≥ 80 °C overrides every input and profile with 100% PWM."}
+                        Note{visible:fanSession;text:guardState+"   ·   "+rpm+" RPM   ·   "+(cfg.src===3&&controlReady?"Minimum ":"Target ")+targetDuty+"%   ·   Reported "+pwm+"%"}
                         RowLayout{
                             Layout.fillWidth:true;spacing:14
                             ColumnLayout{
@@ -921,7 +957,7 @@ ApplicationWindow {
                                     }
                                     SpinBox{
                                         editable:true;Layout.fillWidth:true;enabled:cfg.mode===3&&index<3
-                                        from:index===0?20:cfg.curve[index*2-1]
+                                        from:index===0?40:cfg.curve[index*2-1]
                                         to:index===4?100:cfg.curve[index*2+3]
                                         value:cfg.curve[index*2+1]
                                         textFromValue:function(v){return v+" %"}
@@ -931,7 +967,7 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Note{text:cfg.src===3?"Check the PWM cable before applying.":"Port 1 controls all fans on this hub channel."}
+                        Note{text:cfg.src===3?"Only use with a connected PWM cable. Low feedback triggers full speed.":"Port 1 controls all fans on this hub channel."}
                         }
                     }
                     Panel{
@@ -957,10 +993,8 @@ ApplicationWindow {
                             SpinBox{Layout.fillWidth:true;from:0;to:60;value:opts.delay;onValueModified:option("delay",value)}
                             Txt{text:"Display"}
                             Pick{Layout.fillWidth:true;model:["Leave unchanged","Saved widgets","Third monitor"];currentIndex:opts.display;onActivated:n=>option("display",n)}
-                            Txt{visible:!opts.external;text:"Lighting"}
-                            Pick{visible:!opts.external;Layout.fillWidth:true;model:["Leave unchanged","Apply saved lighting"];currentIndex:opts.hub===2?1:0;onActivated:n=>option("hub",n*2)}
                         }
-                        Note{text:"EX6 waits up to 30 seconds for devices. Fan curves are never applied at startup."}
+                        Note{text:"Only the display can start automatically. Hub access requires confirmation each session."}
                         Rule{}
                         RowLayout{
                             Note{text:"Settings are saved automatically."}
@@ -976,19 +1010,24 @@ ApplicationWindow {
             Pick{model:names;currentIndex:slot;implicitWidth:158;onActivated:n=>loadSlot(n)}
             Btn{text:"Save profile";onClicked:save()}
             Txt{text:win.status;Layout.fillWidth:true;Layout.minimumWidth:80;wrapMode:Text.Wrap;maximumLineCount:2;color:sub;font.pixelSize:13}
-            Cap{text:"0.7.0"}
+            Cap{text:"0.7.1"}
         }
     }
     Dialog{
-        id:confirm;modal:true;anchors.centerIn:parent;width:480;title:"Apply hub fan curve?"
+        id:confirm;modal:true;anchors.centerIn:parent;width:510;title:fanSession?"Apply protected curve?":"Take control of hub cooling?"
         contentItem:Txt{
             wrapMode:Text.WordWrap;elide:Text.ElideNone
-            text:inputs[cfg.src]+"  /  "+(cfg.src===3?"Check the PWM cable.":fanModes[cfg.mode]+". Keep the hub session open for temperature updates.")+"\n\nExperimental on firmware V1.00.01. Verify RPM after applying. Loss of signal behavior is untested."
+            text:inputs[cfg.src]+"  /  "+(cfg.src===3?"Verify the PWM cable.":fanModes[cfg.mode])+"\n\n"+(fanSession?"":"This can override motherboard cooling. EX6 will request 100% and check fan feedback first. Test only at idle.\n\n")+"Full speed at 80 °C in all modes. Experimental on V1.00.01. Verify actual RPM. If the check fails, verify that motherboard control resumes."
         }
         footer:DialogButtonBox{
             Btn{text:"Cancel";DialogButtonBox.buttonRole:DialogButtonBox.RejectRole}
-            Btn{text:"Apply";high:true;DialogButtonBox.buttonRole:DialogButtonBox.AcceptRole}
+            Btn{text:fanSession?"Apply":"Start check";high:true;DialogButtonBox.buttonRole:DialogButtonBox.AcceptRole}
         }
-        onAccepted:if(opts.fans&&fanSession&&!opts.external&&!releasing&&hub.running&&rpm!=="—"&&rpm!=="-")hub.send("fan "+cfg.src+" "+cfg.mode+" "+cfg.curve.join(" "))
+        property bool applying:false
+        onAboutToShow:applying=fanSession
+        onAccepted:{
+            if(!applying)openFan()
+            else if(controlReady)hub.send("fan "+curveArgs().join(" "))
+        }
     }
 }

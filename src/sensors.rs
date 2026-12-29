@@ -329,3 +329,120 @@ impl SystemReader {
         s
     }
 }
+
+// CPU polling must not wait for NVIDIA or depend on the presence of a GPU.
+pub fn package() -> Option<u8> {
+    let path = cpu_path(Path::new("/sys/class/hwmon")).ok()?;
+    package_value(&fs::read_to_string(path).ok()?)
+}
+fn package_value(s: &str) -> Option<u8> {
+    let raw = s.trim().parse::<u32>().ok()?;
+    (1000..=150000)
+        .contains(&raw)
+        .then(|| raw.div_ceil(1000) as u8)
+}
+type GpuSnapshot = std::sync::Arc<std::sync::Mutex<Option<(Instant, u8, u8)>>>;
+pub struct GpuReader(GpuSnapshot);
+impl GpuReader {
+    pub fn spawn() -> Self {
+        let sample: GpuSnapshot = Default::default();
+        let writer = sample.clone();
+        thread::spawn(move || {
+            let mut nv = nvml::Session::open();
+            loop {
+                let started = Instant::now();
+                let result = nv.as_ref().and_then(nvml::Session::read).or_else(|| {
+                    nv = None;
+                    smi().ok()
+                });
+                *writer.lock().unwrap() = result.map(|(t, l)| (started, t, l));
+                thread::sleep(Duration::from_millis(750));
+            }
+        });
+        Self(sample)
+    }
+    pub fn read(&self) -> Option<(u8, u8)> {
+        let (at, temp, load) = (*self.0.lock().ok()?)?;
+        (at.elapsed() <= Duration::from_secs(3)).then_some((temp, load))
+    }
+}
+#[cfg(test)]
+mod independent_tests {
+    use super::*;
+    #[test]
+    fn hot_and_invalid() {
+        assert_eq!(package_value("100000"), Some(100));
+        assert_eq!(package_value("79999"), Some(80));
+        for s in ["0", "-1", "bad", "150001"] {
+            assert!(package_value(s).is_none())
+        }
+    }
+    #[test]
+    fn stalled_gpu() {
+        let gpu = GpuReader(Default::default());
+        *gpu.0.lock().unwrap() = Some((Instant::now() - Duration::from_secs(4), 45, 80));
+        assert!(gpu.read().is_none())
+    }
+}
+
+// Keep the control loop responsive even if a hwmon read stalls. Retain the
+// hottest sample until consumed, and latch missing CPU data until observed.
+struct CpuSample {
+    last: Instant,
+    recent: u8,
+    peak: u8,
+    failed: bool,
+}
+pub struct PackageReader(std::sync::Arc<std::sync::Mutex<CpuSample>>);
+impl PackageReader {
+    pub fn spawn() -> io::Result<Self> {
+        let cpu = package()
+            .ok_or_else(|| io::Error::other("No CPU package reading. Control blocked."))?;
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(CpuSample {
+            last: Instant::now(),
+            recent: cpu,
+            peak: cpu,
+            failed: false,
+        }));
+        let writer = shared.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_millis(150));
+            let started = Instant::now();
+            let t = package();
+            let mut s = writer.lock().unwrap();
+            if let Some(t) = t {
+                s.peak = s.peak.max(t);
+                s.recent = t;
+                s.last = started;
+            } else {
+                s.failed = true;
+            }
+        });
+        Ok(Self(shared))
+    }
+    pub fn read(&self) -> Option<u8> {
+        let mut s = self.0.lock().ok()?;
+        let ok = !s.failed && s.last.elapsed() <= Duration::from_secs(1);
+        let peak = s.peak;
+        s.peak = s.recent;
+        s.failed = false;
+        ok.then_some(peak)
+    }
+}
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    #[test]
+    fn peak_and_stall() {
+        let r = PackageReader(std::sync::Arc::new(std::sync::Mutex::new(CpuSample {
+            last: Instant::now(),
+            recent: 51,
+            peak: 100,
+            failed: false,
+        })));
+        assert_eq!(r.read(), Some(100));
+        assert_eq!(r.read(), Some(51));
+        r.0.lock().unwrap().last = Instant::now() - Duration::from_secs(2);
+        assert_eq!(r.read(), None)
+    }
+}

@@ -196,7 +196,6 @@ class Desktop : public QObject{
     QSettings prefs;
     Q_PROPERTY(bool trayReady READ trayReady NOTIFY trayChanged)
     QMenu menu;
-    QAction *lightingAction=nullptr;
     QSystemTrayIcon tray;
     QTimer tick;
     bool available=false,wanted=false;
@@ -217,12 +216,11 @@ public:
         tray.setToolTip("EX6 Max");
         tray.setContextMenu(&menu);
         auto add=[this](QString label,QString op){
-            auto act=menu.addAction(label,this,[this,op]{emit action(op);});if(op=="lighting")lightingAction=act;
+            menu.addAction(label,this,[this,op]{emit action(op);});
         };
         add("Open EX6 Max","show");menu.addSeparator();
         add("Third monitor","monitor");
         add("Widgets","widgets");
-        add("Apply lighting","lighting");
         add("Settings","settings");
         menu.addSeparator();add("Quit EX6","quit");
         connect(&tray,&QSystemTrayIcon::activated,this,[this](auto reason){
@@ -231,7 +229,10 @@ public:
         connect(&tick,&QTimer::timeout,this,[this]{check();});
         if(!preview)tick.start(1200);
     }
-    Q_INVOKABLE void externalLighting(bool external){lightingAction->setVisible(!external);}
+    Q_INVOKABLE void alert(const QString &message){
+        record("ALERT · "+message);
+        if(available)tray.showMessage("EX6 cooling",message,QSystemTrayIcon::Critical,15000);
+    }
     Q_INVOKABLE void coolerUI(){if(!preview)QDesktopServices::openUrl(QUrl("http://127.0.0.1:11987/"));}
     Q_INVOKABLE QString fanNames(){return prefs.value("fanNames").toString();}
     Q_INVOKABLE void renameFans(QString v){if(!preview){prefs.setValue("fanNames",v);prefs.sync();}}

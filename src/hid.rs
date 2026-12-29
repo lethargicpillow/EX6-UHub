@@ -238,24 +238,12 @@ fn open(nodes: &[Node], model: Device) -> io::Result<(File, String)> {
 }
 
 pub fn info(nodes: &[Node]) -> io::Result<()> {
-    let mut ok = false;
-    let mut error = None;
-    for model in [Device::Lcd, Device::Hub] {
-        if nodes.iter().any(|n| n.model == model) {
-            match open(nodes, model) {
-                Ok(_) => ok = true,
-                Err(e) => {
-                    eprintln!("{}: {e}", model.name());
-                    error = Some(e)
-                }
-            }
-        }
+    // Never open the shared hub from a diagnostic or LCD command.
+    if nodes.iter().any(|n| n.model == Device::Hub) {
+        println!("Hub V3 detected (no session)");
     }
-    if let Some(e) = error {
-        return Err(e);
-    }
-    if !ok {
-        return Err(io::Error::other("No compatible interface"));
+    if nodes.iter().any(|n| n.model == Device::Lcd) {
+        open(nodes, Device::Lcd)?;
     }
     Ok(())
 }
