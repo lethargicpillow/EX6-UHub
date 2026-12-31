@@ -1010,7 +1010,7 @@ ApplicationWindow {
             Pick{model:names;currentIndex:slot;implicitWidth:158;onActivated:n=>loadSlot(n)}
             Btn{text:"Save profile";onClicked:save()}
             Txt{text:win.status;Layout.fillWidth:true;Layout.minimumWidth:80;wrapMode:Text.Wrap;maximumLineCount:2;color:sub;font.pixelSize:13}
-            Cap{text:"0.7.2"}
+            Cap{text:"0.7.3"}
         }
     }
     Dialog{

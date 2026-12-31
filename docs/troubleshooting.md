@@ -15,6 +15,7 @@ journalctl -b -u phanteks-ex6-drm.service --no-pager
 
 | Symptom | Next step |
 | --- | --- |
+| AppImage 0.7.2 reports `cannot stat` with `Permission denied` | Quit EX6. Use 0.7.3 or retry the same file with `--appimage-extract-and-run --install` as your desktop user. Reboot after success. |
 | Missing version or anything other than 0.7.2 | Keep **Third monitor** off. Check kernel headers, Secure Boot and the [full installation](installation.md). A user-only update cannot replace the driver. |
 | Changed kernel or moved the cable | Reinstall with the LCD connected, then reboot. The driver binds only to the configured LCD USB port. |
 | Missing renderer | Run `~/.local/lib/phanteks-ex6/get-render` or use the [offline package](installation.md#renderer-and-offline-setup). |

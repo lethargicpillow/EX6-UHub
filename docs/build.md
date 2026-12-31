@@ -21,6 +21,7 @@ Run these commands from a clean checkout. The installer checks the packaged file
 sha256sum --quiet --check SHA256SUMS
 ./build.sh
 bash tests/gui.sh
+bash tests/installer.sh
 bash tests/framebuffer.sh
 ```
 
@@ -38,7 +39,7 @@ Version 0.7.2 holds GEM references under a mutex and keeps renderer handles per 
 
 ```bash
 ./packaging/appimage.sh /path/to/runtime-x86_64
-./EX6-0.7.2-x86_64.AppImage --appimage-extract
+./EX6-0.7.3-x86_64.AppImage --appimage-extract
 ```
 
 Inspect the extracted tree to review or replace shared libraries. For the existing prebuilt image, use the [download instructions](../dist/README.md).
@@ -53,7 +54,7 @@ Inspect the extracted tree to review or replace shared libraries. For the existi
 ## Publish a version
 
 1. Set the version in `Cargo.toml` and prepare `dist/<version>/` on `main`. Include `RELEASE.md`, the Linux archive, the image parts and an executable `assemble.sh`.
-2. Run the assembler. Generate `SHA256SUMS` from the AppImage followed by the Linux archive in that order. Check that the installer, driver and system services use the same version.
+2. Run the assembler. Generate `SHA256SUMS` from the AppImage followed by the Linux archive in that order. Check that the installer and system services reference the bundled driver version.
 3. Review the release notes and download links. Run **Actions → Publish EX6 → Run workflow** on `main` when ready to publish.
 
 The workflow checks both SHA-256 values before creating the release and its tag at the selected commit. It marks the release as latest and refuses to replace an existing release.

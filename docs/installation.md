@@ -25,8 +25,8 @@ Download the [AppImage and SHA256SUMS](../dist/README.md) into the same director
 ```bash
 cd ~/Downloads
 sha256sum --check --ignore-missing SHA256SUMS
-chmod +x EX6-0.7.2-x86_64.AppImage
-./EX6-0.7.2-x86_64.AppImage --appimage-extract-and-run --install
+chmod +x EX6-0.7.3-x86_64.AppImage
+./EX6-0.7.3-x86_64.AppImage --appimage-extract-and-run --install
 ```
 
 The installer copies the app to `~/.local/lib/phanteks-ex6`, creates a KDE menu entry and requests administrator access for udev rules, the kernel module and two system services. It leaves any loaded driver in memory until reboot. **Do not use `--user-only` for this upgrade.**
@@ -38,7 +38,7 @@ cat /sys/module/aic_drm_ud/version
 systemctl is-active phanteks-ex6-panel.service
 ```
 
-Expect **0.7.2** and **active**. If either check fails, keep **Third monitor** off and [check the logs](troubleshooting.md#driver-and-panel).
+Expect **0.7.2** and **active**. EX6 0.7.3 ships the unchanged 0.7.2 display driver. If either check fails, keep **Third monitor** off and [check the logs](troubleshooting.md#driver-and-panel).
 
 Open **Phanteks EX6 Max** from the KDE menu. Start with **Display → Widgets → Apply**. Review [cooling precautions](cooling.md) before connecting the hub.
 
@@ -54,8 +54,8 @@ The [smaller archive](../dist/README.md) includes prebuilt programs and source. 
 
 ```bash
 cd ~/Downloads
-tar -xzf ex6-0.7.2-linux-x86_64.tar.gz
-cd ex6-0.7.2
+tar -xzf ex6-0.7.3-linux-x86_64.tar.gz
+cd ex6-0.7.3
 ./install.sh
 ```
 

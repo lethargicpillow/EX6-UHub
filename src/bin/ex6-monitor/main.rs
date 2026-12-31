@@ -690,7 +690,7 @@ fn shutdown_panel(p: &Path, open: Open) -> Result<()> {
 fn check_driver(module: &Path) -> Result<()> {
     if get(module, "version") != "0.7.2" {
         return Err(err(
-            "Old or unknown EX6 DRM module blocked. Run the full 0.7.2 installer and reboot.",
+            "Old or unknown EX6 DRM module blocked. Run the full EX6 installer and reboot.",
         ));
     }
     Ok(())

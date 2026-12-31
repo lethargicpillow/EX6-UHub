@@ -2,6 +2,12 @@
 
 # Version history
 
+## 0.7.3 · 31 December 2026
+
+**AppImage installation fix.** The installer now stages additional kernel modules and the shutdown helper outside the FUSE mount before calling sudo. The display driver remains at 0.7.2.
+
+[Downloads](dist/README.md) · [Release notes](dist/0.7.3/RELEASE.md)
+
 ## 0.7.2 · 31 December 2026
 
 **Critical driver update.** Install the full package and reboot before using Third monitor.

@@ -3,7 +3,7 @@
 # Fan control
 
 > [!WARNING]
-> Hub control is experimental. The 0.7.2 supervisor has been tested with simulated devices. Versions 0.6.0 and 0.7.0 could leave the hub at 10% PWM even at 100 °C. Quit those versions and verify that external cooling responds before starting workloads.
+> Hub control is experimental. The fan supervisor has been tested with simulated devices. Versions 0.6.0 and 0.7.0 could leave the hub at 10% PWM even at 100 °C. Quit those versions and verify that external cooling responds before starting workloads.
 
 ## Choose a controller
 

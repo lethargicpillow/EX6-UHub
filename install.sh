@@ -20,7 +20,7 @@ app=$HOME/.local/lib/phanteks-ex6
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 apps=$data/applications
 kernel=$(uname -r)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /tmp/phanteks-ex6.XXXXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 if pgrep -u "$UID" -x ex6-ui >/dev/null || pgrep -x aic-render >/dev/null;then
     echo 'Quit EX6 from the tray and stop ex6-native with Enter before installing.' >&2
@@ -58,14 +58,17 @@ for r in "$app/aic-render" "$HOME/Downloads/ex6-native-0.1.0/aic-render" "$PWD/a
 done
 "$app/get-render" || echo 'Widgets and lighting are available. Retry with Gitee access for monitor mode.'
 if [[ ${1:-} != --user-only ]];then
+    # FUSE may deny even root access to the user's mounted AppImage.
+    # Run sudo outside the mount and give it only staged, absolute paths.
+    admin() (cd / && sudo "$@")
     echo 'Installing HID access for the active KDE session'
     cp packaging/70-phanteks-ex6.rules "$tmp/"
-    sudo install -m644 "$tmp/70-phanteks-ex6.rules" /etc/udev/rules.d/
-    sudo udevadm control --reload-rules
+    admin install -m644 "$tmp/70-phanteks-ex6.rules" /etc/udev/rules.d/
+    admin udevadm control --reload-rules
     for node in /sys/class/hidraw/hidraw*;do
         [[ -r "$node/device/uevent" ]] || continue
         if grep -Eiq '^HID_ID=0003:(00001F3A:00006504|00000416:0000737F|000033C3:00000E05)$' "$node/device/uevent";then
-            sudo udevadm trigger --settle --action=add "$node" || echo 'Reboot to apply the rule.'
+            admin udevadm trigger --settle --action=add "$node" || echo 'Reboot to apply the rule.'
         fi
     done
     port=$(./ex6-monitor port) || { echo 'Connect LCD10-HD and retry the DRM installation.' >&2;exit 1; }
@@ -92,21 +95,29 @@ if [[ ${1:-} != --user-only ]];then
     for unit in phanteks-ex6-drm.service phanteks-ex6-panel.service;do
         sed -e "s/@PORT@/$port/g" -e "s/@UID@/$UID/g" "packaging/$unit" > "$tmp/$unit"
     done
+    cp -- ex6-monitor "$tmp/ex6-monitor"
     # A fallback boot must not load a copy installed by an older release.
+    fallback=()
     for mod in modules/*/aic_drm_ud.ko;do
         ver=${mod%/*}
         ver=${ver##*/}
         [[ $ver == "$kernel" || ! -d /lib/modules/$ver ]] && continue
+        install -Dm644 "$mod" "$tmp/modules/$ver/aic_drm_ud.ko"
+        mod=$tmp/modules/$ver/aic_drm_ud.ko
         [[ $(modinfo -F version "$mod") == 0.7.2 && $(modinfo -F vermagic "$mod" | cut -d' ' -f1) == "$ver" ]] || exit 1
-        sudo install -Dm644 "$mod" "$sysdir/$ver/aic_drm_ud.ko"
+        fallback+=("$ver")
     done
-    sudo install -Dm644 "$ko" "$sysdir/$kernel/aic_drm_ud.ko"
-    sudo install -Dm755 ex6-monitor "$sysdir/ex6-monitor"
-    sudo install -m644 "$tmp/phanteks-ex6-drm.service" "$tmp/phanteks-ex6-panel.service" /etc/systemd/system/
-    sudo systemctl daemon-reload
-    sudo systemctl enable phanteks-ex6-drm.service
-    sudo systemctl enable --now phanteks-ex6-panel.service
-    if [[ ! -d /sys/module/aic_drm_ud ]];then sudo systemctl restart phanteks-ex6-drm.service;fi
+    # Finish staging and validating all fallback modules before installing any.
+    for ver in "${fallback[@]}"; do
+        admin install -Dm644 "$tmp/modules/$ver/aic_drm_ud.ko" "$sysdir/$ver/aic_drm_ud.ko"
+    done
+    admin install -Dm644 "$ko" "$sysdir/$kernel/aic_drm_ud.ko"
+    admin install -Dm755 "$tmp/ex6-monitor" "$sysdir/ex6-monitor"
+    admin install -m644 "$tmp/phanteks-ex6-drm.service" "$tmp/phanteks-ex6-panel.service" /etc/systemd/system/
+    admin systemctl daemon-reload
+    admin systemctl enable phanteks-ex6-drm.service
+    admin systemctl enable --now phanteks-ex6-panel.service
+    if [[ ! -d /sys/module/aic_drm_ud ]];then admin systemctl restart phanteks-ex6-drm.service;fi
     if [[ $(cat /sys/module/aic_drm_ud/version 2>/dev/null || true) != 0.7.2 ||
           $(cat /sys/module/aic_drm_ud/parameters/ex6_port 2>/dev/null || true) != "$port" ]];then
         echo 'Installed. Reboot before using Third monitor. The old module was not unloaded.'
