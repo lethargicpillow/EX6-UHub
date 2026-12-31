@@ -49,3 +49,11 @@ Inspect the extracted tree to review or replace shared libraries. For the existi
 - [ArtInChip UsbDisplay 1.5.2](https://gitee.com/artinchip/d215/tree/master/release_package/20251217/Linux) provides the original driver and renderer. The patched module uses [GPL-2.0](../driver/COPYING). The installer fetches the renderer separately.
 - The AppImage includes library notices in `licenses/`. [Debian Sources](https://sources.debian.org/) provides sources for Qt 6.8.2 components qt6-base, qt6-declarative, qt6-wayland, qt6-imageformats, qt6-svg and their dependencies.
 - [AppImage runtime](https://github.com/AppImage/type2-runtime/commit/fedfad5) · [Runtime license](../packaging/runtime-COPYING)
+
+## Publish a version
+
+1. Set the version in `Cargo.toml` and prepare `dist/<version>/` on `main`. Include `RELEASE.md`, the Linux archive, the image parts and an executable `assemble.sh`.
+2. Run the assembler. Generate `SHA256SUMS` from the AppImage followed by the Linux archive in that order. Check that the installer, driver and system services use the same version.
+3. Review the release notes and download links. Run **Actions → Publish EX6 → Run workflow** on `main` when ready to publish.
+
+The workflow checks both SHA-256 values before creating the release and its tag at the selected commit. It marks the release as latest and refuses to replace an existing release.

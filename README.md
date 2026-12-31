@@ -3,7 +3,7 @@
   <h1>EX6-UHub</h1>
   <p>Use the Phanteks EX6 Max LCD as a sensor dashboard or a third monitor on Linux.</p>
   <p><strong>Kubuntu x86_64 · KDE Plasma Wayland · LCD10-HD · NexLinq Hub V3</strong></p>
-  <p><a href="https://github.com/lethargicpillow/EX6-UHub/releases/download/v0.7.2/EX6-0.7.2-x86_64.AppImage"><strong>Download AppImage 0.7.2</strong></a> &nbsp;·&nbsp; <a href="dist/0.7.2/RELEASE.md">Release notes</a> &nbsp;·&nbsp; <a href="dist/0.7.2/SHA256SUMS">SHA-256</a> &nbsp;·&nbsp; <a href="docs/installation.md">Installation guide</a></p>
+  <p><a href="https://github.com/lethargicpillow/EX6-UHub/releases/download/v0.7.2/EX6-0.7.2-x86_64.AppImage"><strong>Download AppImage 0.7.2</strong></a> &nbsp;·&nbsp; <a href="https://github.com/lethargicpillow/EX6-UHub/releases/tag/v0.7.2">Release notes</a> &nbsp;·&nbsp; <a href="dist/0.7.2/SHA256SUMS">SHA-256</a> &nbsp;·&nbsp; <a href="docs/installation.md">Installation guide</a></p>
 </div>
 
 > [!WARNING]
