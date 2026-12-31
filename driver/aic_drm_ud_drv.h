@@ -34,7 +34,6 @@ struct drm_mode_create_dumb;
 #define FREE_URB_TIMEOUT	(HZ * 2)
 
 #define MAX_TRANSFER		(PAGE_SIZE * 64)
-#define MAX_SHMEM_NUM		16
 
 struct aic_ud_dev;
 
@@ -73,17 +72,16 @@ struct aic_ud_dev {
 	int fb_size;
 	int authenticated;
 	struct aic_ud_dev_para dev_para;
-	struct aic_ud_drm_con *ud_con;
 
 	struct urb_list urbs;
+	struct usb_anchor submitted;
 
 	bool render_is_online;
 	struct work_struct power_work;
 	int power_state;
 
-	struct drm_file *dfile;
-	struct drm_gem_shmem_object *shmem[MAX_SHMEM_NUM];
-	u32    shmem_cnt;
+	struct aic_renderer *renderer;
+	struct mutex fb_lock;
 
 	struct completion wait_update_start;
 	struct completion wait_update_done;
@@ -94,7 +92,7 @@ struct aic_ud_dev {
 
 int aic_ud_modeset_init(struct drm_device *dev);
 int aic_ud_modeset_free(struct drm_device *dev);
-void aic_ud_gem_close_object(struct drm_gem_object *gem, struct drm_file *file);
+void aic_ud_postclose(struct drm_device *dev, struct drm_file *file);
 
 struct drm_connector *aic_ud_connector_init(struct drm_device *dev);
 

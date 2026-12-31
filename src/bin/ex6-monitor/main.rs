@@ -437,6 +437,9 @@ fn monitor(p: &Path, open: Open) -> Result<()> {
     if id(p) != Some(LCD) {
         return Err(err("Device changed before startup"));
     }
+    // Power may have been latched off during the previous shutdown.
+    write_report(&mut c.file, &black_config(false, 70))?;
+    pause(100);
     let rc = switch(&mut c, true);
     drop(c);
     if let Err(e) = rc {
@@ -493,6 +496,7 @@ fn ensure_module(port: &str) -> Result<()> {
             "DRM unavailable for kernel {k}. Run EX6 with --install again."
         )));
     }
+    check_driver(Path::new("/sys/module/aic_drm_ud"))?;
     if get(dir, "ex6_port") != port || counts().is_err() {
         return Err(err("Module busy or loaded for another USB port"));
     }
@@ -605,11 +609,106 @@ fn back(p: &Path) -> Result<()> {
     info!("RESTORED");
     Ok(())
 }
+// LCD10-HD SetLcdConfig: mode 0, solid background 2, opaque black.
+// NexLinq maps power OFF to 1 in bit 2 of byte 15. Brightness alone
+// cannot switch off a panel that still receives standby USB power.
+fn black_config(off: bool, brightness: u8) -> [u8; 1024] {
+    let mut f = [0; 1024];
+    f[..2].copy_from_slice(&[1, 0x2a]);
+    f[10..17].copy_from_slice(&[9, 0, brightness, 0, 2, u8::from(off) << 2, 255]);
+    f
+}
+fn black_layout() -> [u8; 1024] {
+    // One full-screen slot replaces the previous layout, all 12 colors black.
+    let mut f = [0; 1024];
+    f[..9].copy_from_slice(&[1, 0x30, 0, 1, 0, 1, 0, 0, 0]);
+    f[11..17].copy_from_slice(&[2, 0, 2, 1, 1, 1]);
+    f[24] = 80;
+    f[26] = 1;
+    for color in f[136..184].chunks_exact_mut(4) {
+        color[0] = 255;
+    }
+    f
+}
+fn blank_and_off(c: &mut Control) -> Result<()> {
+    check(c)?;
+    // Attempt the power command even after a failed preparatory report.
+    for f in [black_config(false, 0), black_layout()] {
+        if let Err(e) = write_report(&mut c.file, &f) {
+            info!("LCD blank failed · {e}")
+        }
+        pause(100);
+    }
+    write_report(&mut c.file, &black_config(true, 0))?;
+    pause(150);
+    info!("LCD10-HD · black layout and power-off requested");
+    Ok(())
+}
+fn shutdown_panel(p: &Path, open: Open) -> Result<()> {
+    if !valid_port(&name(p)) {
+        return Err(err("Invalid LCD port"));
+    }
+    let start = Instant::now();
+    let mut switching = false;
+    // The session manager may already have started the MON -> LCD transition.
+    // Wait for that exact physical port. Never follow a new hidraw number alone.
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_secs(10) {
+            return Err(err("LCD did not return to widget mode"));
+        }
+        match id(p) {
+            Some(LCD) => {
+                identity(p, LCD)?;
+                if let Ok(mut c) = open(p, LCD) {
+                    if switching {
+                        pause(500)
+                    }
+                    return blank_and_off(&mut c);
+                }
+            }
+            Some(MON) if !switching => {
+                identity(p, MON)?;
+                if let Ok(mut c) = open(p, MON) {
+                    switching = true;
+                    if let Err(e) = switch(&mut c, false) {
+                        info!("Mode switch · {e}")
+                    }
+                }
+            }
+            Some(MON) => (),
+            Some(_) => return Err(err("Unexpected USB device. No LCD command sent.")),
+            None if !switching && elapsed >= Duration::from_secs(5) => {
+                info!("LCD absent. No command sent.");
+                return Ok(());
+            }
+            None => (),
+        }
+        pause(100)
+    }
+}
+fn check_driver(module: &Path) -> Result<()> {
+    if get(module, "version") != "0.7.2" {
+        return Err(err(
+            "Old or unknown EX6 DRM module blocked. Run the full 0.7.2 installer and reboot.",
+        ));
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    if cmd == "shutdown-lcd" {
+        let port = args.next().ok_or_else(|| err("USB port required"))?;
+        if !valid_port(&port) || args.next().is_some() {
+            return Err(err("Invalid USB port"));
+        }
+        return shutdown_panel(&Path::new(ROOT).join(port), connect);
+    }
     if unsafe { geteuid() } == 0 {
         return Err(err("Run as your KDE user"));
     }
-    let cmd = std::env::args().nth(1).unwrap_or_default();
     if !matches!(cmd.as_str(), "session" | "restore" | "port") {
         return Err(err("ex6-monitor session | restore | port"));
     }

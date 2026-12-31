@@ -2,28 +2,31 @@
 
 Independent Linux controller for the Phanteks EX6 Max, NexLinq Hub V3 and LCD10-HD. Built for Kubuntu x86_64 on KDE Plasma Wayland. Rust handles USB and monitoring. The desktop app uses Qt Quick and C++.
 
-## Version 0.7.1
+## Version 0.7.2
 
-**Cooling advisory.** Do not use 0.6.0 or 0.7.0 to open the hub, including for lighting. One system reported 10% PWM at 100 °C with the session open. Motherboard control returned after exiting EX6. Quit those versions and check that external cooling responds before starting workloads. The 0.7.1 supervisor has been tested with simulated devices only. Leave Fan control off on systems using external cooling.
+**Critical driver update.** Earlier bundled DRM modules can crash the kernel when KWin replaces a framebuffer. Do not start Third monitor with the old driver. Install the full update and reboot. The new app rejects unversioned and mismatched modules before entering monitor mode.
 
-[Source and prebuilt programs](https://github.com/lethargicpillow/EX6-UHub/raw/refs/heads/main/dist/0.7.1/ex6-0.7.1-linux-x86_64.tar.gz) · [Checksums](dist/0.7.1/SHA256SUMS)
+**Cooling advisory.** Do not use 0.6.0 or 0.7.0 to open the hub, including for lighting. One system reported 10% PWM at 100 °C with the session open. Motherboard control returned after exiting EX6. Quit those versions and check that external cooling responds before starting workloads. The 0.7.2 supervisor has been tested with simulated devices only. Leave Fan control off on systems using external cooling.
+
+[Source and prebuilt programs](https://github.com/lethargicpillow/EX6-UHub/raw/refs/heads/main/dist/0.7.2/ex6-0.7.2-linux-x86_64.tar.gz) · [Checksums](dist/0.7.2/SHA256SUMS)
 
 To assemble the prebuilt AppImage from this checkout, run the following from the repository root. The script verifies SHA-256 before making the file executable.
 
 ```bash
-./dist/0.7.1/assemble.sh
-cp dist/0.7.1/EX6-0.7.1-x86_64.AppImage ~/Downloads/
+./dist/0.7.2/assemble.sh
+cp dist/0.7.2/EX6-0.7.2-x86_64.AppImage ~/Downloads/
 ```
 
-### Upgrade from 0.6.0 or 0.7.0
+### Upgrading from 0.6.0 through 0.7.1
 
-Choose **Quit EX6** in the tray. If you already installed the DRM module and udev rules for this kernel and USB port, update just the app. Display and lighting profiles are retained. Earlier hub curves are replaced in memory with updated presets. Review them before connecting. The old SDK startup option migrates to external lighting control.
+Quit EX6 from the tray and use the full installation below. A user-only update cannot replace the old driver or install shutdown handling. No running kernel module is forcibly removed. After reboot, verify the loaded driver and panel service.
 
 ```bash
-cd ~/Downloads
-chmod +x EX6-0.7.1-x86_64.AppImage
-./EX6-0.7.1-x86_64.AppImage --appimage-extract-and-run --install --user-only && ~/.local/lib/phanteks-ex6/start
+cat /sys/module/aic_drm_ud/version
+systemctl is-active phanteks-ex6-panel.service
 ```
+
+Expect 0.7.2 and active. If either check fails, keep monitor mode off and review the service logs. Older hub curves below the safety floor are replaced in memory with updated presets. Review settings before starting hub control.
 
 ### First installation or new kernel
 
@@ -31,8 +34,8 @@ Stop ex6-native with Enter if it is running. Connect the LCD and save open work 
 
 ```bash
 cd ~/Downloads
-chmod +x EX6-0.7.1-x86_64.AppImage
-./EX6-0.7.1-x86_64.AppImage --appimage-extract-and-run --install && ~/.local/lib/phanteks-ex6/start
+chmod +x EX6-0.7.2-x86_64.AppImage
+./EX6-0.7.2-x86_64.AppImage --appimage-extract-and-run --install
 ```
 
 Launch Phanteks EX6 Max from the KDE application menu. Launching again shows the existing window. Under **Settings**, choose login startup, delay, tray visibility, window behavior and display mode. Hub access is never restored automatically, including from old lighting preferences.
@@ -64,7 +67,17 @@ Monitor mode requires the original aic-render 1.5.2. The installer reuses a veri
 
 Prebuilt modules cover Ubuntu 7.3.0-9, -10, -11, -15, -23, -24 and -28 generic. For other kernels the installer attempts a local build. Install matching build tools and headers with `sudo apt install build-essential linux-headers-$(uname -r)`. Compatibility with future kernels is unverified. Secure Boot requires a trusted module signature. EX6 does not change Secure Boot policy. There is no DKMS update. Repeat full installation after a kernel or LCD USB port change. Reboot after changing ports.
 
-The phanteks-ex6-drm.service unit loads the module for the detected LCD port at boot independently of desktop autostart. The service does not switch display mode or set fan speeds. Disable loading with `sudo systemctl disable phanteks-ex6-drm.service` and reboot.
+The phanteks-ex6-drm.service unit loads the patched module from /usr/local/lib/phanteks-ex6/0.7.2 at boot. It only binds to the specified LCD port. To stop loading the module, run `sudo systemctl disable phanteks-ex6-drm.service` and reboot.
+
+### Panel shutdown
+
+The separate phanteks-ex6-panel.service runs a system-owned helper on orderly shutdown or reboot, even when the GUI was closed. It waits for the configured USB port, returns an active monitor to widget mode, checks LCD10-HD rev 0200 with firmware V1.0.0.3, sends a black background and a black full-screen layout, then requests power off with SetLcdConfig. It never opens the fan hub. Applying widgets or starting monitor mode sends power on. This cannot cover sudden power loss or a kernel hang. Firmware behavior under USB standby power still needs a hardware check.
+
+After reboot, test without powering down by quitting EX6 and running `sudo systemctl restart phanteks-ex6-panel.service`. Restarting the service runs its stop action and arms it again. The helper logs USB writes, which do not confirm the panel is physically dark. Inspect the previous shutdown with `journalctl -b -1 -u phanteks-ex6-panel.service --no-pager`.
+
+### Driver regression
+
+On 7.3.0-23-generic the old module's aic_ud_record_cur_fb.isra.0.cold+0x157 is the return address of drm_gem_free_mmap_offset. The two framebuffer slots stored borrowed pointers. The replacement holds GEM references under a mutex, keeps renderer handles per open file, leaves mmap offset destruction to DRM and drains USB submissions before teardown. The driver patch is relative to ArtInChip UsbDisplay 1.5.2.
 
 ## Diagnostics
 
@@ -85,8 +98,9 @@ The tarball includes prebuilt binaries. Use `./install.sh` from its extracted di
 ./build.sh
 cargo test --locked
 bash tests/gui.sh
+bash tests/framebuffer.sh
 ```
 
-GUI tests use a temporary home and simulated hardware. For AppImage builds on Debian 13 amd64, also install qt6-wayland, qt6-image-formats-plugins, squashfs-tools and the QML modules above. Run `./packaging/appimage.sh /path/to/runtime-x86_64`. Extract the image with `./EX6-0.7.1-x86_64.AppImage --appimage-extract` to inspect or replace shared libraries.
+GUI tests use a temporary home and simulated hardware. The framebuffer test compiles the production cache functions with a userspace DRM test double and requires GCC, binutils, AddressSanitizer and UBSan. It also checks the bundled module symbols. A live KWin session on the target kernel is still required for hardware validation. For AppImage builds on Debian 13 amd64, also install qt6-wayland, qt6-image-formats-plugins, squashfs-tools and the QML modules above. Run `./packaging/appimage.sh /path/to/runtime-x86_64`. Extract the image with `./EX6-0.7.2-x86_64.AppImage --appimage-extract` to inspect or replace shared libraries.
 
-The device behavior and layouts were informed by the supplied NexLinq Windows package and UI examples. No Windows application code or DLLs are bundled. The patched ArtInChip UsbDisplay 1.5.2 module source, GPL-2.0 terms and changes are in driver/, driver/COPYING and ex6.patch. The patch limits device matching and adds counters. For the original package see ArtInChip above. Library notices are in the AppImage licenses directory. Qt 6.8.2 sources for qt6-base, qt6-declarative, qt6-wayland, qt6-imageformats, qt6-svg and dependency sources are available from [Debian Sources](https://sources.debian.org/). The [AppImage runtime](https://github.com/AppImage/type2-runtime/commit/fedfad5) license is in packaging/runtime-COPYING.
+The device behavior and layouts were informed by the supplied NexLinq Windows package and UI examples. No Windows application code or DLLs are bundled. The patched ArtInChip UsbDisplay 1.5.2 module source, GPL-2.0 terms and changes are in driver/, driver/COPYING and ex6.patch. The patch limits device matching, adds counters and corrects buffer ownership and USB teardown. For the original package see ArtInChip above. Library notices are in the AppImage licenses directory. Qt 6.8.2 sources for qt6-base, qt6-declarative, qt6-wayland, qt6-imageformats, qt6-svg and dependency sources are available from [Debian Sources](https://sources.debian.org/). The [AppImage runtime](https://github.com/AppImage/type2-runtime/commit/fedfad5) license is in packaging/runtime-COPYING.

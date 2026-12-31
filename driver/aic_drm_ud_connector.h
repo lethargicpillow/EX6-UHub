@@ -15,9 +15,6 @@ struct edid;
 struct aic_ud_drm_con {
 	struct drm_connector connector;
 	struct edid *edid;
-	struct urb urb_in;
-	struct urb urb_out;
-	struct completion complete;
 };
 
 #endif //__AIC_DRM_UD_CONNECTOR_H__

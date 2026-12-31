@@ -27,477 +27,272 @@
 
 #include "aic_drm_ud_drv.h"
 
-static void aic_ud_vunmap_one_shmem(struct aic_ud_dev *ud,
-				    struct drm_gem_shmem_object *shmem)
-{
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
-	struct iosys_map map = {0};
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-	struct dma_buf_map map = {0};
-#endif
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	if (!refcount_read(&shmem->vmap_use_count))
-		return;
-#else
-	if (!shmem->vmap_use_count)
-		return;
-#endif
+#include <drm/drm_file.h>
+/*
+ * EX6 0.7.2. KMS, the USB device and the renderer file have independent
+ * lifetimes. Each cached framebuffer owns one GEM reference. Renderer
+ * handles belong to the calling file, never to the KMS commit thread.
+ */
+struct aic_renderer {
+	struct drm_gem_object *obj[2];
+	u32 handle[2];
+};
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	DRM_DEBUG("vunmap shmem %#lx (%d)\n", (long)shmem, refcount_read(&shmem->vmap_use_count));
-#else
-	DRM_DEBUG("vunmap shmem %#lx (%d)\n", (long)shmem, shmem->vmap_use_count);
-#endif
-	mutex_lock(&ud->send_lock);
-	if (shmem->vaddr) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-		map.vaddr = shmem->vaddr;
-		drm_gem_shmem_vunmap_locked(shmem, &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
-		map.vaddr = shmem->vaddr;
-		drm_gem_shmem_vunmap(shmem, &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
-		map.vaddr = shmem->vaddr;
-		drm_gem_shmem_vunmap(&shmem->base, &map);
-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
-		map.vaddr = shmem->vaddr;
-		drm_gem_shmem_vunmap(shmem, &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-		map.vaddr = shmem->vaddr;
-		drm_gem_shmem_vunmap(&shmem->base, &map);
-#else
-		drm_gem_shmem_vunmap(&shmem->base, shmem->vaddr);
-#endif
+void aic_ud_postclose(struct drm_device *dev, struct drm_file *file)
+{
+	struct aic_ud_dev *ud = to_aic_ud(dev);
+	struct aic_renderer *r = file->driver_priv;
+
+	if (!r)
+		return;
+	mutex_lock(&ud->fb_lock);
+	if (ud->renderer == r) {
+		ud->renderer = NULL;
+		ud->render_is_online = false;
+		complete_all(&ud->wait_update_done);
 	}
-	mutex_unlock(&ud->send_lock);
+	mutex_unlock(&ud->fb_lock);
+	/* DRM has already torn down this file's handle table. */
+	drm_gem_object_put(r->obj[0]);
+	drm_gem_object_put(r->obj[1]);
+	kfree(r);
 }
 
-static void aic_ud_vunmap_all_shmem(struct aic_ud_dev *ud)
+/* Caller holds fb_lock and a live ioctl reference to file. */
+static int aic_ud_export_fb(struct aic_ud_dev *ud, struct drm_file *file,
+			    struct aic_ud_gem_info *info)
 {
-	int i;
+	struct aic_renderer *r = file->driver_priv;
+	int slot = ud->cur_fb_id;
+	struct drm_gem_object *obj = ud->fb_obj[slot];
+	struct drm_gem_object *old = r->obj[slot], *lookup;
+	u32 handle;
+	int ret;
 
-	for (i = 0; i < MAX_SHMEM_NUM; i++) {
-		if (ud->shmem[i]) {
-			aic_ud_vunmap_one_shmem(ud, ud->shmem[i]);
-			ud->shmem_cnt--;
-			ud->shmem[i] = NULL;
+	if (!obj)
+		return -EAGAIN;
+	*info = ud->fb_info[slot];
+	if (old) {
+		lookup = drm_gem_object_lookup(file, r->handle[slot]);
+		if (lookup == old && old == obj) {
+			drm_gem_object_put(lookup);
+			info->handle = r->handle[slot];
+			return 0;
 		}
+		if (lookup == old)
+			drm_gem_handle_delete(file, r->handle[slot]);
+		drm_gem_object_put(lookup);
+		r->obj[slot] = NULL;
+		drm_gem_object_put(old);
 	}
-}
-
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0))
-void aic_ud_gem_close_object(struct drm_gem_object *gem, struct drm_file *file)
-{
-	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(gem);
-	struct aic_ud_dev *ud = to_aic_ud(gem->dev);
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	DRM_DEBUG("close shmem %#lx (%d)\n", (long)shmem, refcount_read(&shmem->vmap_use_count));
-#else
-	DRM_DEBUG("close shmem %#lx (%d)\n", (long)shmem, shmem->vmap_use_count);
-#endif
-	aic_ud_vunmap_one_shmem(ud, shmem);
-}
-#endif
-
-int aic_ud_ioctl_wait_update(struct drm_device *dev, void *data,
-			     struct drm_file *file_priv)
-{
-	struct aic_ud_dev *ud = to_aic_ud(dev);
-	int ret = 0, idx, fb_id;
-	struct aic_ud_gem_info *info;
-
-	if (!drm_dev_enter(dev, &idx)) {
-		aic_ud_vunmap_all_shmem(ud);
-		return -ENODEV;
-	}
-
-	if (!ud->render_is_online) {
-		ud->render_is_online = true;
-
-		/*
-		 * Return the frame recorded while the render was offline,
-		 * so the first frame is not lost when the UI keeps idle.
-		 */
-		if (ud->fb_obj[ud->cur_fb_id])
-			goto fill_info;
-	}
-
-	/* Wait for the next handle_damage event */
-	if (!wait_for_completion_timeout(&ud->wait_update_start, msecs_to_jiffies(1000))) {
-		ret = -EAGAIN;
-		goto out;
-	}
-
-fill_info:
-	fb_id = ud->cur_fb_id;
-	info = &ud->fb_info[fb_id];
-
-	if (ud->fb_obj[fb_id] && !info->handle) {
-		drm_gem_handle_create(file_priv, ud->fb_obj[fb_id], &info->handle);
-		ud->dfile = file_priv;
-		DRM_DEBUG("Create handle %d\n", info->handle);
-	}
-
-	memcpy(data, info, sizeof(struct aic_ud_gem_info));
-
-out:
-	drm_dev_exit(idx);
-
-	return ret;
-}
-
-int aic_ud_ioctl_update_done(struct drm_device *dev, void *data,
-			     struct drm_file *file_priv)
-{
-	struct aic_ud_dev *ud = to_aic_ud(dev);
-	int idx;
-
-	// DRM_INFO("%s() - Update done\n", __func__);
-	complete(&ud->wait_update_done);
-
-	if (!drm_dev_enter(dev, &idx)) {
-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
-		return -ENODEV;
-	}
-
-	drm_dev_exit(idx);
+	ret = drm_gem_handle_create(file, obj, &handle);
+	if (ret)
+		return ret;
+	drm_gem_object_get(obj);
+	r->obj[slot] = obj;
+	r->handle[slot] = handle;
+	info->handle = handle;
 	return 0;
 }
 
-int aic_ud_ioctl_render_done(struct drm_device *dev, void *data,
-			     struct drm_file *file_priv)
+int aic_ud_ioctl_wait_update(struct drm_device *dev, void *data, struct drm_file *file)
 {
-	struct aic_ud_gem_info *info = data;
-	struct drm_gem_object *obj = NULL;
-	struct drm_gem_shmem_object *shmem = NULL;
 	struct aic_ud_dev *ud = to_aic_ud(dev);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
-	struct iosys_map map = {0};
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-	struct dma_buf_map map = {0};
-#endif
-	int ret = 0, idx;
+	bool first;
+	int idx, ret = -EAGAIN;
 
-	if (!ud->render_is_online) {
-		DRM_INFO("%s() - Maybe render exit!\n", __func__);
-		return -EBADF;
-	}
-
-	if (!drm_dev_enter(dev, &idx)) {
-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
+	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
+
+	mutex_lock(&ud->fb_lock);
+	if (!file->driver_priv)
+		file->driver_priv = kzalloc(sizeof(struct aic_renderer), GFP_KERNEL);
+	if (!file->driver_priv) {
+		ret = -ENOMEM;
+		goto unlock;
 	}
-
-	DRM_DEBUG("%s() - Render done\n", __func__);
-
-	obj = drm_gem_object_lookup(file_priv, info->handle);
-	if (!obj) {
-		DRM_DEV_ERROR(dev->dev, "Failed to find GEM obj by handle %d\n", info->handle);
-		drm_dev_exit(idx);
-		return -EINVAL;
+	if (ud->renderer && ud->renderer != file->driver_priv) {
+		ret = -EBUSY;
+		goto unlock;
 	}
-	mutex_lock(&ud->send_lock);
-
-	shmem = to_drm_gem_shmem_obj(obj);
-	if (!shmem->vaddr) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-		if (drm_gem_shmem_vmap_locked(shmem, &map)) {
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
-		if (drm_gem_shmem_vmap(shmem, &map)) {
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
-		if (drm_gem_shmem_vmap(&shmem->base, &map)) {
-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
-		if (drm_gem_shmem_vmap(shmem, &map)) {
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-		if (drm_gem_shmem_vmap(&shmem->base, &map)) {
-#else
-		shmem->vaddr = drm_gem_shmem_vmap(obj);
-#endif
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-			DRM_DEV_ERROR(dev->dev, "Failed to vmap %d\n", info->handle);
-			drm_gem_object_put(obj);
-			drm_dev_exit(idx);
-			return -EINVAL;
-		}
-#endif
+	ud->renderer = file->driver_priv;
+	first = !ud->render_is_online;
+	ud->render_is_online = true;
+	if (!first || !ud->fb_obj[ud->cur_fb_id]) {
+		mutex_unlock(&ud->fb_lock);
+		if (!wait_for_completion_timeout(&ud->wait_update_start, HZ))
+			goto out;
+		mutex_lock(&ud->fb_lock);
 	}
-
-	aic_ud_send_frame(to_aic_ud(dev), shmem->vaddr, info->size);
-
-	drm_gem_object_put(obj);
-	mutex_unlock(&ud->send_lock);
-
+	ret = aic_ud_export_fb(ud, file, data);
+unlock:
+	mutex_unlock(&ud->fb_lock);
+out:
 	drm_dev_exit(idx);
-	DRM_DEBUG("Send out %d data by handle %d\n", info->size, info->handle);
 	return ret;
 }
 
-int aic_ud_ioctl_gem_create(struct drm_device *dev, void *data,
-			    struct drm_file *file_priv)
+int aic_ud_ioctl_update_done(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct aic_ud_dev *ud = to_aic_ud(dev);
+	int idx, ret = -EBADF;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	mutex_lock(&ud->fb_lock);
+	if (ud->renderer && ud->renderer == file->driver_priv) {
+		complete(&ud->wait_update_done);
+		ret = 0;
+	}
+	mutex_unlock(&ud->fb_lock);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static int aic_ud_send_object(struct aic_ud_dev *ud, struct drm_gem_object *obj,
+			      u32 len)
+{
+	struct iosys_map map = { };
+	int ret;
+
+	if (!len || len > obj->size || len > INT_MAX)
+		return -EINVAL;
+	mutex_lock(&ud->send_lock);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+	ret = drm_gem_vmap(obj, &map);
+#else
+	ret = drm_gem_vmap_unlocked(obj, &map);
+#endif
+	if (!ret) {
+		if (map.is_iomem || !map.vaddr)
+			ret = -EIO;
+		else
+			ret = aic_ud_send_frame(ud, map.vaddr, len);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+		drm_gem_vunmap(obj, &map);
+#else
+		drm_gem_vunmap_unlocked(obj, &map);
+#endif
+	}
+	mutex_unlock(&ud->send_lock);
+	return ret;
+}
+
+int aic_ud_ioctl_render_done(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	struct aic_ud_dev *ud = to_aic_ud(dev);
+	struct aic_ud_gem_info *info = data;
+	struct drm_gem_object *obj;
+	int idx, ret = -EINVAL;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	obj = drm_gem_object_lookup(file, info->handle);
+	if (obj) {
+		if (!obj->import_attach)
+			ret = aic_ud_send_object(ud, obj, info->size);
+		drm_gem_object_put(obj);
+	}
+	drm_dev_exit(idx);
+	return ret;
+}
+
+int aic_ud_ioctl_gem_create(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct aic_ud_gem_info *info = data;
-	struct drm_gem_shmem_object *shmem = NULL;
-	struct aic_ud_dev *ud = to_aic_ud(dev);
-	int ret = 0, idx;
+	struct drm_gem_shmem_object *shmem;
+	int ret, idx;
 
-	if (ud->shmem_cnt >= MAX_SHMEM_NUM) {
-		DRM_ERROR("Exceed the max number of shmem!\n");
-		return -ENOMEM;
-	}
-
-	if (!drm_dev_enter(dev, &idx)) {
-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
+	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	}
-
 	shmem = drm_gem_shmem_create(dev, info->size);
 	if (IS_ERR(shmem)) {
 		ret = PTR_ERR(shmem);
-		goto out;
+	} else {
+		ret = drm_gem_handle_create(file, &shmem->base, &info->handle);
+		if (!ret)
+			info->offset = drm_vma_node_offset_addr(&shmem->base.vma_node);
+		drm_gem_object_put(&shmem->base);
 	}
-
-	ret = drm_gem_handle_create(file_priv, &shmem->base, &info->handle);
-	drm_gem_object_put(&shmem->base);
-	if (ret)
-		goto out;
-
-	info->offset = drm_vma_node_offset_addr(&shmem->base.vma_node);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
-		  (long)shmem, refcount_read(&shmem->vmap_use_count), info->handle);
-#else
-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
-		  (long)shmem, shmem->vmap_use_count, info->handle);
-#endif
-
-	ud->shmem[ud->shmem_cnt++] = shmem;
-out:
 	drm_dev_exit(idx);
 	return ret;
 }
 
-static int aic_ud_free_prev_fb(struct aic_ud_dev *ud, int fb_id)
+int aic_ud_ioctl_gem_destroy(struct drm_device *dev, void *data, struct drm_file *file)
 {
-	if (!ud->fb_obj[fb_id])
-		return 0;
-
-	drm_gem_free_mmap_offset(ud->fb_obj[fb_id]);
-	if (ud->dfile)
-		drm_gem_handle_delete(ud->dfile, ud->fb_info[fb_id].handle);
-
-	ud->dfile = NULL;
-	ud->fb_obj[fb_id] = NULL;
-	ud->fb_info[fb_id].handle = 0;
-	return 0;
-}
-
-int aic_ud_ioctl_gem_destroy(struct drm_device *dev, void *data,
-			     struct drm_file *file_priv)
-{
-	struct drm_gem_shmem_object *shmem = NULL;
-	struct aic_ud_dev *ud = to_aic_ud(dev);
 	struct aic_ud_gem_info *info = data;
-	struct drm_gem_object *obj = NULL;
 
-	obj = drm_gem_object_lookup(file_priv, info->handle);
-	if (unlikely(!obj)) {
-		DRM_ERROR("Failed to find GEM obj by handle %d\n", info->handle);
-		return -1;
-	}
-
-	shmem = to_drm_gem_shmem_obj(obj);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
-		  (long)shmem, refcount_read(&shmem->vmap_use_count), info->handle);
-#else
-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
-		  (long)shmem, shmem->vmap_use_count, info->handle);
-#endif
-	aic_ud_vunmap_one_shmem(ud, shmem);
-	ud->shmem_cnt--;
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
-	drm_gem_shmem_free(shmem);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
-	drm_gem_shmem_free_object(obj);
-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
-	drm_gem_shmem_free(shmem);
-#else
-	drm_gem_shmem_free_object(obj);
-#endif
-	if (ud->render_is_online) {
-		ud->render_is_online = false;
-		aic_ud_free_prev_fb(ud, 0);
-		aic_ud_free_prev_fb(ud, 1);
-	}
-
-	return 0;
+	/* Release this file's handle. DRM owns the mapping and final free. */
+	return drm_gem_handle_delete(file, info->handle);
 }
 
+/* All reads and replacements of the two slots are under fb_lock. */
 static int aic_ud_record_cur_fb(struct aic_ud_dev *ud, struct drm_framebuffer *fb)
 {
-	struct drm_gem_object *obj = fb->obj[0];
-	struct aic_ud_gem_info *info = NULL;
-	int ret = 0, fb_id = ud->cur_fb_id;
+	struct drm_gem_object *obj = fb->obj[0], *old;
+	int slot = ud->cur_fb_id, ret;
+	struct aic_ud_gem_info info = {
+		.width = fb->width, .height = fb->height, .pitch = fb->pitches[0],
+		.flag = AIC_UD_FB_IS_CHANGED,
+	};
 
-	if (ud->fb_obj[fb_id] == obj)
-		return 0; /* It's already recorded */
-
-	if (ud->fb_obj[!fb_id] == obj) {
-		ud->cur_fb_id = !ud->cur_fb_id;
-		return 0; /* Switch to another FB object */
+	if (!obj || obj->dev != &ud->drm ||
+	    check_mul_overflow(info.pitch, info.height, &info.size) ||
+	    info.size > obj->size)
+		return -EINVAL;
+	if (ud->fb_obj[slot] != obj && ud->fb_obj[slot])
+		slot ^= 1;
+	old = ud->fb_obj[slot];
+	if (old != obj) {
+		ret = drm_gem_create_mmap_offset(obj);
+		if (ret)
+			return ret;
+		drm_gem_object_get(obj);
+		ud->fb_obj[slot] = obj;
+		drm_gem_object_put(old);
 	}
-
-	if (obj->import_attach)
-		DRM_INFO("FB obj: %#lx, dma_buf: %#lx, import: %#lx (dma %#lx), size: %#lx / %#x\n",
-			 (long)obj, (long)obj->dma_buf, (long)obj->import_attach, (long)obj->import_attach->dmabuf,
-			 (long)obj->size, ud->fb_size);
-
-	else
-		DRM_INFO("FB obj: %#lx, dma_buf: %#lx, import: %#lx, size: %#lx / %#x\n",
-			 (long)obj, (long)obj->dma_buf, (long)obj->import_attach,
-			 (long)obj->size, ud->fb_size);
-
-	if (!ud->fb_obj[fb_id]) {
-		/* The current object is empty */
-		info = &ud->fb_info[fb_id];
-	} else if (!ud->fb_obj[!fb_id]) {
-		/* The other object is empty */
-		fb_id = !fb_id;
-		info = &ud->fb_info[fb_id];
-	} else {
-		/* Release one object space */
-		fb_id = !fb_id;
-		aic_ud_free_prev_fb(ud, fb_id);
-		info = &ud->fb_info[fb_id];
-	}
-	ud->fb_obj[fb_id] = obj;
-	ud->cur_fb_id = fb_id;
-
-	if (obj->import_attach && !obj->dma_buf)
-		obj->dma_buf = obj->import_attach->dmabuf;
-
-	/* Make it mmapable */
-	ret = drm_gem_create_mmap_offset(obj);
-	if (ret) {
-		dev_err(obj->dev->dev, "Could not allocate mmap offset\n");
-		return -1;
-	}
-	info->width  = fb->width;
-	info->height = fb->height;
-	info->pitch  = fb->pitches[0];
-	info->size   = info->pitch * info->height;
-	info->offset = drm_vma_node_offset_addr(&obj->vma_node);
-	info->flag   = AIC_UD_FB_IS_CHANGED; /* Notify userspace do mmap() */
-	info->handle = 0; /* Create it in aic_ud_ioctl_wait_update() later */
-	DRM_INFO("Record to FB obj %d: %#lx, size: %ld, offset: %#lx\n", fb_id,
-		 (long)obj, (long)obj->size, (long)info->offset);
-
+	info.offset = drm_vma_node_offset_addr(&obj->vma_node);
+	ud->fb_info[slot] = info;
+	ud->cur_fb_id = slot;
 	return 0;
 }
 
-static int aic_ud_handle_damage(struct drm_framebuffer *fb, int x, int y,
-				int width, int height)
+static int aic_ud_handle_damage(struct drm_framebuffer *fb)
 {
-	struct drm_device *dev = fb->dev;
-	struct aic_ud_dev *ud = to_aic_ud(dev);
-	struct dma_buf_attachment *import_attach = fb->obj[0]->import_attach;
-	int ret, tmp_ret;
-	void *vaddr = NULL;
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
-	struct iosys_map map = {0};
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-	struct dma_buf_map map = {0};
-#endif
+	struct aic_ud_dev *ud = to_aic_ud(fb->dev);
+	struct drm_gem_object *obj = fb->obj[0];
+	bool notify;
+	int ret;
 
-	if (ud->dev_para.media_format == PIXEL_ENCODE_JPEG ||
-	    ud->dev_para.media_format == PIXEL_ENCODE_H264) {
-		if (!ud->render_is_online) {
-			/*
-			 * Keep the latest FB recorded while the render is
-			 * offline, the first WAIT_UPDATE will return it.
-			 */
-			aic_ud_record_cur_fb(ud, fb);
-			return 0;
+	if (!obj)
+		return -EINVAL;
+	if (ud->dev_para.media_format != PIXEL_ENCODE_JPEG &&
+	    ud->dev_para.media_format != PIXEL_ENCODE_H264) {
+		if (obj->import_attach) {
+			ret = dma_buf_begin_cpu_access(obj->import_attach->dmabuf, DMA_FROM_DEVICE);
+			if (ret)
+				return ret;
 		}
+		ret = aic_ud_send_object(ud, obj, ud->fb_size);
+		if (obj->import_attach)
+			dma_buf_end_cpu_access(obj->import_attach->dmabuf, DMA_FROM_DEVICE);
+		return ret;
+	}
 
-		if (!ud->authenticated)
-			return 0;
-
-		aic_ud_record_cur_fb(ud, fb);
-
+	mutex_lock(&ud->fb_lock);
+	ret = aic_ud_record_cur_fb(ud, fb);
+	notify = !ret && ud->render_is_online && READ_ONCE(ud->authenticated);
+	if (notify) {
+		reinit_completion(&ud->wait_update_done);
 		complete(&ud->wait_update_start);
-
-		if (!wait_for_completion_timeout(&ud->wait_update_done,
-						 msecs_to_jiffies(500))) {
-			DRM_INFO("Update-done timeout! Maybe render is offline\n");
-			ud->render_is_online = false;
-		}
-
-		return 0;
 	}
-
-	if (import_attach) {
-		ret = dma_buf_begin_cpu_access(import_attach->dmabuf,
-					       DMA_FROM_DEVICE);
-		if (ret)
-			return ret;
+	mutex_unlock(&ud->fb_lock);
+	if (notify && !wait_for_completion_timeout(&ud->wait_update_done, HZ / 2)) {
+		mutex_lock(&ud->fb_lock);
+		ud->render_is_online = false;
+		try_wait_for_completion(&ud->wait_update_start);
+		mutex_unlock(&ud->fb_lock);
 	}
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-	drm_gem_vmap(fb->obj[0], &map);
-	vaddr = map.vaddr;
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
-	drm_gem_vmap_unlocked(fb->obj[0], &map);
-	vaddr = map.vaddr;
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
-	drm_gem_shmem_vmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
-	vaddr = map.vaddr;
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
-	drm_gem_shmem_vmap(fb->obj[0], &map);
-	vaddr = map.vaddr;
-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
-	drm_gem_shmem_vmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
-	vaddr = map.vaddr;
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-	drm_gem_shmem_vmap(fb->obj[0], &map);
-	vaddr = map.vaddr;
-#else
-	vaddr = drm_gem_shmem_vmap(fb->obj[0]);
-#endif
-	if (IS_ERR(vaddr)) {
-		DRM_ERROR("failed to vmap fb\n");
-		goto out_dma_buf_end_cpu_access;
-	}
-
-	aic_ud_send_frame(to_aic_ud(dev), vaddr, ud->fb_size);
-	if (vaddr) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
-		drm_gem_vunmap(fb->obj[0], &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
-		drm_gem_vunmap_unlocked(fb->obj[0], &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
-		drm_gem_shmem_vunmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
-		drm_gem_shmem_vunmap(fb->obj[0], &map);
-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
-		drm_gem_shmem_vunmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
-		drm_gem_shmem_vunmap(fb->obj[0], &map);
-#else
-		drm_gem_shmem_vunmap(fb->obj[0], vaddr);
-#endif
-	}
-
-out_dma_buf_end_cpu_access:
-	if (import_attach) {
-		tmp_ret = dma_buf_end_cpu_access(import_attach->dmabuf,
-						 DMA_FROM_DEVICE);
-		if (tmp_ret && !ret)
-			ret = tmp_ret; /* only update ret if not set yet */
-	}
-
 	return ret;
 }
 
@@ -537,14 +332,24 @@ static void aic_ud_pipe_enable(struct drm_simple_display_pipe *pipe,
 			       struct drm_plane_state *plane_state)
 {
 	struct drm_framebuffer *fb = plane_state->fb;
+	int idx;
+
+	if (!fb || !drm_dev_enter(pipe->crtc.dev, &idx))
+		return;
 
 	aic_ud_set_power_state(to_aic_ud(pipe->crtc.dev), POWER_STATE_ENTER_D0);
-	aic_ud_handle_damage(fb, 0, 0, fb->width, fb->height);
+	aic_ud_handle_damage(fb);
+	drm_dev_exit(idx);
 }
 
 static void aic_ud_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
+	int idx;
+
+	if (!drm_dev_enter(pipe->crtc.dev, &idx))
+		return;
 	aic_ud_set_power_state(to_aic_ud(pipe->crtc.dev), POWER_STATE_EXIT_D0);
+	drm_dev_exit(idx);
 }
 
 static void aic_ud_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -559,14 +364,11 @@ static void aic_ud_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!fb)
 		return;
 
-	if (!drm_dev_enter(drm, &idx)) {
-		aic_ud_vunmap_all_shmem(to_aic_ud(drm));
+	if (!drm_dev_enter(drm, &idx))
 		return;
-	}
 
 	if (drm_atomic_helper_damage_merged(old_plane_state, state, &rect))
-		aic_ud_handle_damage(fb, rect.x1, rect.y1, rect.x2 - rect.x1,
-				     rect.y2 - rect.y1);
+		aic_ud_handle_damage(fb);
 
 	drm_dev_exit(idx);
 }
@@ -680,6 +482,7 @@ int aic_ud_modeset_init(struct drm_device *dev)
 	init_completion(&ud->wait_update_start);
 	init_completion(&ud->wait_update_done);
 	mutex_init(&ud->send_lock);
+	mutex_init(&ud->fb_lock);
 
 	drm_mode_config_reset(dev);
 	return 0;
@@ -689,11 +492,16 @@ int aic_ud_modeset_free(struct drm_device *dev)
 {
 	struct aic_ud_dev *ud = to_aic_ud(dev);
 
-	aic_ud_vunmap_all_shmem(ud);
-	aic_ud_free_prev_fb(ud, 0);
-	aic_ud_free_prev_fb(ud, 1);
+	int i;
 
+	mutex_lock(&ud->fb_lock);
 	ud->render_is_online = false;
+	for (i = 0; i < ARRAY_SIZE(ud->fb_obj); i++) {
+		struct drm_gem_object *obj = ud->fb_obj[i];
 
+		ud->fb_obj[i] = NULL;
+		drm_gem_object_put(obj);
+	}
+	mutex_unlock(&ud->fb_lock);
 	return 0;
 }

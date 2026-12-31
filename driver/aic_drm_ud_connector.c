@@ -15,6 +15,7 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_print.h>
+#include <drm/drm_drv.h>
 
 #include "aic_drm_ud_drv.h"
 #include "aic_drm_ud_connector.h"
@@ -30,7 +31,7 @@ static int aic_ud_transfer(struct aic_ud_dev *ud, const char *data,
 {
 	struct urb *urb = NULL;
 
-	if (unlikely(!len || len > MAX_TRANSFER)) {
+	if (unlikely(!len || len > ud->urbs.size)) {
 		dev_err(&ud->udev->dev, "Invalid data length %d\n", len);
 		return -EINVAL;
 	}
@@ -88,8 +89,8 @@ int aic_ud_send_frame(struct aic_ud_dev *ud, void *buf, u32 size)
 	if (aic_ud_send_frame_head(ud, size))
 		goto failed;
 
-	for (pos = 0; pos < size; pos += MAX_TRANSFER) {
-		int len = min_t(int, MAX_TRANSFER, size - pos);
+	for (pos = 0; pos < size; pos += ud->urbs.size) {
+		int len = min_t(int, ud->urbs.size, size - pos);
 
 		if (aic_ud_transfer(ud, (char *)buf, pos, len))
 			goto failed;
@@ -131,60 +132,49 @@ int aic_ud_get_dev_para(struct aic_ud_dev *ud)
 	return ret;
 }
 
-static void aic_ud_comm_urb_complete(struct urb *urb)
-{
-	struct aic_ud_drm_con *ud_con = urb->context;
-
-	complete(&ud_con->complete);
-}
-
-int aic_ud_ioctl_send_data(struct drm_device *dev, void *data,
-			   struct drm_file *file_priv)
+/* Keep command traffic inside the unplug barrier. Synchronous bulk I/O
+ * guarantees no completion callback can outlive a timeout or connector. */
+static int aic_ud_command(struct drm_device *dev, struct aic_ud_pkt *pkt, bool in)
 {
 	struct aic_ud_dev *ud = to_aic_ud(dev);
-	struct aic_ud_drm_con *con = ud->ud_con;
-	struct aic_ud_pkt *pkt = data;
+	int ret, idx, actual = 0;
+	unsigned int pipe;
+	void *buf;
 
-	if (unlikely(!pkt->len || pkt->len > AIC_UD_COMM_DATA_LEN)) {
-		DRM_ERROR("Invalid data length %d\n", pkt->len);
+	if (!in && (!pkt->len || pkt->len > sizeof(pkt->data)))
 		return -EINVAL;
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	buf = kzalloc(sizeof(pkt->data), GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
 	}
-
-	con->urb_out.transfer_buffer_length = pkt->len;
-	memcpy(con->urb_out.transfer_buffer, pkt->data, pkt->len);
-	if (usb_submit_urb(&con->urb_out, GFP_ATOMIC)) {
-		aic_ud_comm_urb_complete(&con->urb_out);
-		DRM_ERROR("%s()%d - USB sumbit failed!\n", __func__, __LINE__);
-		return -EBUSY;
+	if (!in)
+		memcpy(buf, pkt->data, pkt->len);
+	pipe = in ? usb_rcvbulkpipe(ud->udev, 1) : usb_sndbulkpipe(ud->udev, 1);
+	mutex_lock(&ud->send_lock);
+	ret = usb_bulk_msg(ud->udev, pipe, buf, in ? sizeof(pkt->data) : pkt->len,
+			   &actual, 1000);
+	mutex_unlock(&ud->send_lock);
+	if (!ret && in) {
+		pkt->len = actual;
+		memcpy(pkt->data, buf, actual);
 	}
-	if (!wait_for_completion_timeout(&con->complete, AIC_UD_CON_TIMEOUT)) {
-		DRM_ERROR("Failed to send the encrypted data!\n");
-		return -EBUSY;
-	}
-
-	return 0;
+	kfree(buf);
+out:
+	drm_dev_exit(idx);
+	return ret;
 }
 
-int aic_ud_ioctl_recv_data(struct drm_device *dev, void *data,
-			   struct drm_file *file_priv)
+int aic_ud_ioctl_send_data(struct drm_device *dev, void *data, struct drm_file *file)
 {
-	struct aic_ud_dev *ud = to_aic_ud(dev);
-	struct aic_ud_drm_con *con = ud->ud_con;
-	struct aic_ud_pkt *pkt = data;
+	return aic_ud_command(dev, data, false);
+}
 
-	if (usb_submit_urb(&con->urb_in, GFP_ATOMIC)) {
-		aic_ud_comm_urb_complete(&con->urb_in);
-		DRM_ERROR("%s()%d - USB sumbit failed!\n", __func__, __LINE__);
-		return -EBUSY;
-	}
-	if (!wait_for_completion_timeout(&con->complete, AIC_UD_CON_TIMEOUT)) {
-		DRM_ERROR("Failed to receive the plain data!\n");
-		return -EBUSY;
-	}
-
-	pkt->len = con->urb_in.actual_length;
-	memcpy(pkt->data, con->urb_in.transfer_buffer, pkt->len);
-	return 0;
+int aic_ud_ioctl_recv_data(struct drm_device *dev, void *data, struct drm_file *file)
+{
+	return aic_ud_command(dev, data, true);
 }
 
 int aic_ud_ioctl_auth_pass(struct drm_device *dev, void *data,
@@ -192,7 +182,7 @@ int aic_ud_ioctl_auth_pass(struct drm_device *dev, void *data,
 {
 	struct aic_ud_dev *ud = to_aic_ud(dev);
 
-	ud->authenticated = true;
+	WRITE_ONCE(ud->authenticated, true);
 	return 0;
 }
 
@@ -201,13 +191,16 @@ int aic_ud_ioctl_set_encode_type(struct drm_device *dev, void *data,
 {
 	struct aic_ud_dev *ud = to_aic_ud(dev);
 	struct aic_ud_encode_type *type = data;
-	int ret = 0;
+	int ret, idx;
 
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 	ret = usb_control_msg(ud->udev, usb_sndctrlpipe(ud->udev, 0),
 			      VENDOR_CMD4_SET_ENCODE_TYPE,
 			      USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
 			      type->encode_type, type->yuv_format, NULL, 0,
 			      USB_CTRL_SET_TIMEOUT);
+	drm_dev_exit(idx);
 	if (ret < 0) {
 		DRM_ERROR("Failed to set encode type %u, YUV format %u. return %d\n",
 			  type->encode_type, type->yuv_format, ret);
@@ -258,53 +251,13 @@ static enum drm_connector_status aic_ud_detect(struct drm_connector *connector,
 	return connector_status_connected;
 }
 
-static int aic_ud_comm_urb_init(struct aic_ud_drm_con *ud_con)
-{
-	struct aic_ud_dev *ud = to_aic_ud(ud_con->connector.dev);
-	char *buf = NULL;
-
-	usb_init_urb(&ud_con->urb_in);
-	buf = usb_alloc_coherent(ud->udev, AIC_UD_COMM_DATA_LEN, GFP_KERNEL,
-				 &ud_con->urb_in.transfer_dma);
-	if (!buf)
-		return -ENOMEM;
-	usb_fill_bulk_urb(&ud_con->urb_in, ud->udev, usb_rcvbulkpipe(ud->udev, 1),
-			  buf, AIC_UD_COMM_DATA_LEN, aic_ud_comm_urb_complete, ud_con);
-	ud_con->urb_in.transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
-
-	usb_init_urb(&ud_con->urb_out);
-	buf = usb_alloc_coherent(ud->udev, AIC_UD_COMM_DATA_LEN, GFP_KERNEL,
-				 &ud_con->urb_out.transfer_dma);
-	if (!buf)
-		return -ENOMEM;
-	usb_fill_bulk_urb(&ud_con->urb_out, ud->udev, usb_sndbulkpipe(ud->udev, 1),
-			  buf, AIC_UD_COMM_DATA_LEN, aic_ud_comm_urb_complete, ud_con);
-	ud_con->urb_out.transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
-
-	return 0;
-}
-
-static void aic_ud_comm_urb_free(struct drm_connector *connector)
-{
-	struct aic_ud_dev *ud = to_aic_ud(connector->dev);
-	struct aic_ud_drm_con *ud_con =	to_aic_con(connector);
-
-	usb_free_coherent(ud->udev, AIC_UD_COMM_DATA_LEN,
-			  ud_con->urb_in.transfer_buffer,
-			  ud_con->urb_in.transfer_dma);
-	usb_free_coherent(ud->udev, AIC_UD_COMM_DATA_LEN,
-			  ud_con->urb_out.transfer_buffer,
-			  ud_con->urb_out.transfer_dma);
-}
-
 static void aic_ud_connector_destroy(struct drm_connector *connector)
 {
 	struct aic_ud_drm_con *ud_con = to_aic_con(connector);
 
 	kfree(ud_con->edid);
-	aic_ud_comm_urb_free(connector);
 	drm_connector_cleanup(connector);
-	kfree(connector);
+	kfree(ud_con);
 }
 
 static const struct drm_connector_helper_funcs aic_ud_con_helper_funcs = {
@@ -326,14 +279,18 @@ struct drm_connector *aic_ud_connector_init(struct drm_device *dev)
 	struct aic_ud_dev *ud = to_aic_ud(dev);
 	struct aic_ud_drm_con *ud_con;
 	struct drm_connector *connector = NULL;
+	int ret;
 
 	ud_con = kzalloc(sizeof(struct aic_ud_drm_con), GFP_KERNEL);
 	if (!ud_con)
 		return ERR_PTR(-ENOMEM);
 
 	connector = &ud_con->connector;
-	drm_connector_init(dev, connector, &aic_ud_con_funcs,
-			   DRM_MODE_CONNECTOR_VGA);
+	ret = drm_connector_init(dev, connector, &aic_ud_con_funcs, DRM_MODE_CONNECTOR_VGA);
+	if (ret) {
+		kfree(ud_con);
+		return ERR_PTR(ret);
+	}
 	drm_connector_helper_add(connector, &aic_ud_con_helper_funcs);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
@@ -347,19 +304,11 @@ struct drm_connector *aic_ud_connector_init(struct drm_device *dev)
 #else
 	ud_con->edid = drm_do_get_edid(connector, aic_ud_get_edid_block, ud);
 #endif
-	if (!ud_con->edid)
-		goto error;
-
-	if (aic_ud_comm_urb_init(ud_con))
-		goto error;
-
-	ud->ud_con = ud_con;
-	init_completion(&ud_con->complete);
-
+	if (!ud_con->edid) {
+		drm_connector_cleanup(connector);
+		kfree(ud_con);
+		return ERR_PTR(-ENODEV);
+	}
 	connector->polled = DRM_CONNECTOR_POLL_HPD;
-
 	return connector;
-error:
-	kfree(ud_con);
-	return NULL;
 }

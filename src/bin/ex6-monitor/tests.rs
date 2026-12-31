@@ -114,6 +114,8 @@ fn fake(p: &Path, want: Id) -> Result<Control> {
             if usb.join("completed").exists() {
                 return;
             }
+            assert_eq!(panel.recv(&mut b).unwrap(), 1024);
+            assert_eq!(b, black_config(false, 70));
         }
         let n = panel.recv(&mut b).unwrap();
         assert_eq!(b[..n], packet(len, want == LCD).unwrap());
@@ -142,4 +144,72 @@ fn separate_commands_without_input() {
     restore(&p, fake).unwrap();
     assert_eq!(id(&p), Some(LCD));
     assert!(p.join("completed").is_file())
+}
+
+fn off_mock(p: &Path, want: Id) -> Result<Control> {
+    if want == MON {
+        return fake(p, want);
+    }
+    let (a, b) = UnixDatagram::pair()?;
+    let root = p.to_path_buf();
+    thread::spawn(move || {
+        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut f = [0u8; 1024];
+        assert_eq!(b.recv(&mut f).unwrap(), 1024);
+        assert_eq!(&f[..2], &[1, 0x22]);
+        b.send(&props("LCD10-HD")).unwrap();
+        for n in 0..3 {
+            assert_eq!(b.recv(&mut f).unwrap(), 1024);
+            fs::write(root.join(format!("write{n}")), f).unwrap();
+        }
+    });
+    Ok(Control {
+        file: File::from(OwnedFd::from(a)),
+        len: 1024,
+    })
+}
+#[test]
+fn shutdown_from_both_modes() {
+    for mode in [LCD, MON] {
+        let t = Tree::new("shutdown");
+        let p = t.0.join("1-13.2.2");
+        setup(&p, mode);
+        fs::write(p.join("product"), "LCD10-HD").unwrap();
+        fs::write(p.join("bcdDevice"), "0200").unwrap();
+        shutdown_panel(&p, off_mock).unwrap();
+        assert_eq!(id(&p), Some(LCD));
+        assert_eq!(p.join("completed").exists(), mode == MON);
+        let read = |n| fs::read(p.join(format!("write{n}"))).unwrap();
+        assert_eq!(read(0)[10..20], [9, 0, 0, 0, 2, 0, 255, 0, 0, 0]);
+        assert_eq!(read(1)[..9], [1, 48, 0, 1, 0, 1, 0, 0, 0]);
+        assert!(read(1)[136..184]
+            .chunks_exact(4)
+            .all(|c| c == [255, 0, 0, 0]));
+        assert_eq!(
+            read(2)[..20],
+            [1, 42, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 2, 4, 255, 0, 0, 0]
+        );
+    }
+}
+#[test]
+fn shutdown_rejects_other_devices() {
+    fn forbidden(_: &Path, _: Id) -> Result<Control> {
+        panic!("unexpected HID open")
+    }
+    let t = Tree::new("wrong");
+    let p = t.0.join("1-1");
+    setup(&p, (0x416, 0x737f));
+    assert!(shutdown_panel(&p, forbidden).is_err());
+    setup(&p, LCD);
+    fs::write(p.join("product"), "LCD6-HD").unwrap();
+    assert!(shutdown_panel(&p, forbidden).is_err());
+}
+#[test]
+fn old_module_blocked() {
+    let t = Tree::new("module");
+    assert!(check_driver(&t.0).is_err());
+    fs::write(t.0.join("version"), "0.7.1").unwrap();
+    assert!(check_driver(&t.0).is_err());
+    fs::write(t.0.join("version"), "0.7.2\n").unwrap();
+    check_driver(&t.0).unwrap();
 }

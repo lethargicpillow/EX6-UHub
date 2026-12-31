@@ -1,6 +1,314 @@
+--- a/aic_drm_ud_connector.c
++++ b/aic_drm_ud_connector.c
+@@ -15,6 +15,7 @@
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_print.h>
++#include <drm/drm_drv.h>
+ 
+ #include "aic_drm_ud_drv.h"
+ #include "aic_drm_ud_connector.h"
+@@ -30,7 +31,7 @@
+ {
+ 	struct urb *urb = NULL;
+ 
+-	if (unlikely(!len || len > MAX_TRANSFER)) {
++	if (unlikely(!len || len > ud->urbs.size)) {
+ 		dev_err(&ud->udev->dev, "Invalid data length %d\n", len);
+ 		return -EINVAL;
+ 	}
+@@ -63,6 +64,22 @@
+ 		return 0;
+ }
+ 
++/* EX6 Native 2026-12-28: read-only aggregate USB submission counters.
++ * A submission is neither a USB completion nor a panel refresh. */
++#include <linux/moduleparam.h>
++static atomic64_t ex6_submitted = ATOMIC64_INIT(0);
++static atomic64_t ex6_bytes = ATOMIC64_INIT(0);
++static atomic64_t ex6_failed = ATOMIC64_INIT(0);
++static int ex6_count_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%lld\n",
++			 (long long)atomic64_read(kp->arg));
++}
++static const struct kernel_param_ops ex6_count_ops = { .get = ex6_count_get };
++module_param_cb(submitted, &ex6_count_ops, &ex6_submitted, 0444);
++module_param_cb(payload_bytes, &ex6_count_ops, &ex6_bytes, 0444);
++module_param_cb(failed, &ex6_count_ops, &ex6_failed, 0444);
++
+ /* Transfer one frame data */
+ int aic_ud_send_frame(struct aic_ud_dev *ud, void *buf, u32 size)
+ {
+@@ -70,16 +87,21 @@
+ 
+ 	/* Transfer the whole FrameBuffer */
+ 	if (aic_ud_send_frame_head(ud, size))
+-		return -1;
++		goto failed;
+ 
+-	for (pos = 0; pos < size; pos += MAX_TRANSFER) {
+-		int len = min_t(int, MAX_TRANSFER, size - pos);
++	for (pos = 0; pos < size; pos += ud->urbs.size) {
++		int len = min_t(int, ud->urbs.size, size - pos);
+ 
+ 		if (aic_ud_transfer(ud, (char *)buf, pos, len))
+-			return -1;
++			goto failed;
+ 	}
+ 
++	atomic64_add(size, &ex6_bytes);
++	atomic64_inc(&ex6_submitted);
+ 	return 0;
++failed:
++	atomic64_inc(&ex6_failed);
++	return -1;
+ }
+ 
+ static int aic_ud_get_edid_block(void *data, u8 *buf, unsigned int block,
+@@ -110,60 +132,49 @@
+ 	return ret;
+ }
+ 
+-static void aic_ud_comm_urb_complete(struct urb *urb)
+-{
+-	struct aic_ud_drm_con *ud_con = urb->context;
+-
+-	complete(&ud_con->complete);
+-}
+-
+-int aic_ud_ioctl_send_data(struct drm_device *dev, void *data,
+-			   struct drm_file *file_priv)
++/* Keep command traffic inside the unplug barrier. Synchronous bulk I/O
++ * guarantees no completion callback can outlive a timeout or connector. */
++static int aic_ud_command(struct drm_device *dev, struct aic_ud_pkt *pkt, bool in)
+ {
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	struct aic_ud_drm_con *con = ud->ud_con;
+-	struct aic_ud_pkt *pkt = data;
++	int ret, idx, actual = 0;
++	unsigned int pipe;
++	void *buf;
+ 
+-	if (unlikely(!pkt->len || pkt->len > AIC_UD_COMM_DATA_LEN)) {
+-		DRM_ERROR("Invalid data length %d\n", pkt->len);
++	if (!in && (!pkt->len || pkt->len > sizeof(pkt->data)))
+ 		return -EINVAL;
+-	}
+-
+-	con->urb_out.transfer_buffer_length = pkt->len;
+-	memcpy(con->urb_out.transfer_buffer, pkt->data, pkt->len);
+-	if (usb_submit_urb(&con->urb_out, GFP_ATOMIC)) {
+-		aic_ud_comm_urb_complete(&con->urb_out);
+-		DRM_ERROR("%s()%d - USB sumbit failed!\n", __func__, __LINE__);
+-		return -EBUSY;
+-	}
+-	if (!wait_for_completion_timeout(&con->complete, AIC_UD_CON_TIMEOUT)) {
+-		DRM_ERROR("Failed to send the encrypted data!\n");
+-		return -EBUSY;
+-	}
+-
+-	return 0;
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
++	buf = kzalloc(sizeof(pkt->data), GFP_KERNEL);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	if (!in)
++		memcpy(buf, pkt->data, pkt->len);
++	pipe = in ? usb_rcvbulkpipe(ud->udev, 1) : usb_sndbulkpipe(ud->udev, 1);
++	mutex_lock(&ud->send_lock);
++	ret = usb_bulk_msg(ud->udev, pipe, buf, in ? sizeof(pkt->data) : pkt->len,
++			   &actual, 1000);
++	mutex_unlock(&ud->send_lock);
++	if (!ret && in) {
++		pkt->len = actual;
++		memcpy(pkt->data, buf, actual);
++	}
++	kfree(buf);
++out:
++	drm_dev_exit(idx);
++	return ret;
+ }
+ 
+-int aic_ud_ioctl_recv_data(struct drm_device *dev, void *data,
+-			   struct drm_file *file_priv)
++int aic_ud_ioctl_send_data(struct drm_device *dev, void *data, struct drm_file *file)
+ {
+-	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	struct aic_ud_drm_con *con = ud->ud_con;
+-	struct aic_ud_pkt *pkt = data;
+-
+-	if (usb_submit_urb(&con->urb_in, GFP_ATOMIC)) {
+-		aic_ud_comm_urb_complete(&con->urb_in);
+-		DRM_ERROR("%s()%d - USB sumbit failed!\n", __func__, __LINE__);
+-		return -EBUSY;
+-	}
+-	if (!wait_for_completion_timeout(&con->complete, AIC_UD_CON_TIMEOUT)) {
+-		DRM_ERROR("Failed to receive the plain data!\n");
+-		return -EBUSY;
+-	}
++	return aic_ud_command(dev, data, false);
++}
+ 
+-	pkt->len = con->urb_in.actual_length;
+-	memcpy(pkt->data, con->urb_in.transfer_buffer, pkt->len);
+-	return 0;
++int aic_ud_ioctl_recv_data(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	return aic_ud_command(dev, data, true);
+ }
+ 
+ int aic_ud_ioctl_auth_pass(struct drm_device *dev, void *data,
+@@ -171,7 +182,7 @@
+ {
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+ 
+-	ud->authenticated = true;
++	WRITE_ONCE(ud->authenticated, true);
+ 	return 0;
+ }
+ 
+@@ -180,13 +191,16 @@
+ {
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+ 	struct aic_ud_encode_type *type = data;
+-	int ret = 0;
++	int ret, idx;
+ 
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
+ 	ret = usb_control_msg(ud->udev, usb_sndctrlpipe(ud->udev, 0),
+ 			      VENDOR_CMD4_SET_ENCODE_TYPE,
+ 			      USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+ 			      type->encode_type, type->yuv_format, NULL, 0,
+ 			      USB_CTRL_SET_TIMEOUT);
++	drm_dev_exit(idx);
+ 	if (ret < 0) {
+ 		DRM_ERROR("Failed to set encode type %u, YUV format %u. return %d\n",
+ 			  type->encode_type, type->yuv_format, ret);
+@@ -237,53 +251,13 @@
+ 	return connector_status_connected;
+ }
+ 
+-static int aic_ud_comm_urb_init(struct aic_ud_drm_con *ud_con)
+-{
+-	struct aic_ud_dev *ud = to_aic_ud(ud_con->connector.dev);
+-	char *buf = NULL;
+-
+-	usb_init_urb(&ud_con->urb_in);
+-	buf = usb_alloc_coherent(ud->udev, AIC_UD_COMM_DATA_LEN, GFP_KERNEL,
+-				 &ud_con->urb_in.transfer_dma);
+-	if (!buf)
+-		return -ENOMEM;
+-	usb_fill_bulk_urb(&ud_con->urb_in, ud->udev, usb_rcvbulkpipe(ud->udev, 1),
+-			  buf, AIC_UD_COMM_DATA_LEN, aic_ud_comm_urb_complete, ud_con);
+-	ud_con->urb_in.transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+-
+-	usb_init_urb(&ud_con->urb_out);
+-	buf = usb_alloc_coherent(ud->udev, AIC_UD_COMM_DATA_LEN, GFP_KERNEL,
+-				 &ud_con->urb_out.transfer_dma);
+-	if (!buf)
+-		return -ENOMEM;
+-	usb_fill_bulk_urb(&ud_con->urb_out, ud->udev, usb_sndbulkpipe(ud->udev, 1),
+-			  buf, AIC_UD_COMM_DATA_LEN, aic_ud_comm_urb_complete, ud_con);
+-	ud_con->urb_out.transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+-
+-	return 0;
+-}
+-
+-static void aic_ud_comm_urb_free(struct drm_connector *connector)
+-{
+-	struct aic_ud_dev *ud = to_aic_ud(connector->dev);
+-	struct aic_ud_drm_con *ud_con =	to_aic_con(connector);
+-
+-	usb_free_coherent(ud->udev, AIC_UD_COMM_DATA_LEN,
+-			  ud_con->urb_in.transfer_buffer,
+-			  ud_con->urb_in.transfer_dma);
+-	usb_free_coherent(ud->udev, AIC_UD_COMM_DATA_LEN,
+-			  ud_con->urb_out.transfer_buffer,
+-			  ud_con->urb_out.transfer_dma);
+-}
+-
+ static void aic_ud_connector_destroy(struct drm_connector *connector)
+ {
+ 	struct aic_ud_drm_con *ud_con = to_aic_con(connector);
+ 
+ 	kfree(ud_con->edid);
+-	aic_ud_comm_urb_free(connector);
+ 	drm_connector_cleanup(connector);
+-	kfree(connector);
++	kfree(ud_con);
+ }
+ 
+ static const struct drm_connector_helper_funcs aic_ud_con_helper_funcs = {
+@@ -305,14 +279,18 @@
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+ 	struct aic_ud_drm_con *ud_con;
+ 	struct drm_connector *connector = NULL;
++	int ret;
+ 
+ 	ud_con = kzalloc(sizeof(struct aic_ud_drm_con), GFP_KERNEL);
+ 	if (!ud_con)
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	connector = &ud_con->connector;
+-	drm_connector_init(dev, connector, &aic_ud_con_funcs,
+-			   DRM_MODE_CONNECTOR_VGA);
++	ret = drm_connector_init(dev, connector, &aic_ud_con_funcs, DRM_MODE_CONNECTOR_VGA);
++	if (ret) {
++		kfree(ud_con);
++		return ERR_PTR(ret);
++	}
+ 	drm_connector_helper_add(connector, &aic_ud_con_helper_funcs);
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0))
+@@ -326,19 +304,11 @@
+ #else
+ 	ud_con->edid = drm_do_get_edid(connector, aic_ud_get_edid_block, ud);
+ #endif
+-	if (!ud_con->edid)
+-		goto error;
+-
+-	if (aic_ud_comm_urb_init(ud_con))
+-		goto error;
+-
+-	ud->ud_con = ud_con;
+-	init_completion(&ud_con->complete);
+-
++	if (!ud_con->edid) {
++		drm_connector_cleanup(connector);
++		kfree(ud_con);
++		return ERR_PTR(-ENODEV);
++	}
+ 	connector->polled = DRM_CONNECTOR_POLL_HPD;
+-
+ 	return connector;
+-error:
+-	kfree(ud_con);
+-	return NULL;
+ }
 --- a/aic_drm_ud_drv.c
 +++ b/aic_drm_ud_drv.c
-@@ -311,12 +311,25 @@
+@@ -9,6 +9,7 @@
+ #include <linux/module.h>
+ 
+ #include <drm/drm_crtc_helper.h>
++#include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fb_helper.h>
+ #include <drm/drm_file.h>
+@@ -213,6 +214,7 @@
+ 	.gem_vm_ops		= &aic_gem_vm_ops,
+ #endif
+ 
++	.postclose		= aic_ud_postclose,
+ 	.ioctls			= aic_ud_ioctls,
+ 	.num_ioctls		= ARRAY_SIZE(aic_ud_ioctls),
+ 	.fops			= &aic_ud_driver_fops,
+@@ -311,19 +313,36 @@
  	return ud;
  }
  
@@ -26,7 +334,42 @@
  	ud = aic_ud_drv_create(interface);
  	if (IS_ERR(ud))
  		return PTR_ERR(ud);
-@@ -355,9 +368,6 @@
+ 
+ 	ret = drm_dev_register(&ud->drm, 0);
+-	if (ret)
++	if (ret) {
++		usb_set_intfdata(interface, NULL);
++		drm_kms_helper_poll_fini(&ud->drm);
++		aic_ud_drop_usb(&ud->drm);
+ 		return ret;
++	}
+ 
+ 	DRM_INFO("Init ArtInChip USB Display on minor %d\n",
+ 		 ud->drm.primary->index);
+@@ -341,23 +360,22 @@
+ 
+ static void aic_ud_usb_disconnect(struct usb_interface *interface)
+ {
+-	struct drm_device *dev = usb_get_intfdata(interface);
+-	struct aic_ud_dev *ud = NULL;
++	struct aic_ud_dev *ud = usb_get_intfdata(interface);
++	struct drm_device *dev;
+ 
+-	if (!dev)
++	if (!ud)
+ 		return;
+-
+-	ud = to_aic_ud(dev);
+-	cancel_work_sync(&ud->power_work);
++	usb_set_intfdata(interface, NULL);
++	dev = &ud->drm;
+ 	drm_kms_helper_poll_fini(dev);
+-	aic_ud_drop_usb(dev);
++	/* Block new entrants and drain in-flight commits/ioctls first. */
+ 	drm_dev_unplug(dev);
++	drm_atomic_helper_shutdown(dev);
++	cancel_work_sync(&ud->power_work);
++	aic_ud_drop_usb(dev);
  }
  
  static const struct usb_device_id id_table[] = {
@@ -36,58 +379,871 @@
  	{ USB_DEVICE_AND_INTERFACE_INFO(0x33C3, 0x0E05, USB_CLASS_VENDOR_SPEC, 0, 0) },
  	{},
  };
-@@ -377,4 +387,5 @@
+@@ -377,4 +395,6 @@
  #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
  MODULE_IMPORT_NS(DMA_BUF);
  #endif
 +MODULE_DESCRIPTION("ArtInChip USB display, EX6 Native port filter and submission statistics");
++MODULE_VERSION("0.7.2");
  MODULE_LICENSE("GPL");
---- a/aic_drm_ud_connector.c
-+++ b/aic_drm_ud_connector.c
-@@ -63,6 +63,22 @@
- 		return 0;
+--- a/aic_drm_ud_encoder.c
++++ b/aic_drm_ud_encoder.c
+@@ -27,477 +27,272 @@
+ 
+ #include "aic_drm_ud_drv.h"
+ 
+-static void aic_ud_vunmap_one_shmem(struct aic_ud_dev *ud,
+-				    struct drm_gem_shmem_object *shmem)
+-{
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
+-	struct iosys_map map = {0};
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-	struct dma_buf_map map = {0};
+-#endif
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	if (!refcount_read(&shmem->vmap_use_count))
+-		return;
+-#else
+-	if (!shmem->vmap_use_count)
+-		return;
+-#endif
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	DRM_DEBUG("vunmap shmem %#lx (%d)\n", (long)shmem, refcount_read(&shmem->vmap_use_count));
+-#else
+-	DRM_DEBUG("vunmap shmem %#lx (%d)\n", (long)shmem, shmem->vmap_use_count);
+-#endif
+-	mutex_lock(&ud->send_lock);
+-	if (shmem->vaddr) {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-		map.vaddr = shmem->vaddr;
+-		drm_gem_shmem_vunmap_locked(shmem, &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+-		map.vaddr = shmem->vaddr;
+-		drm_gem_shmem_vunmap(shmem, &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
+-		map.vaddr = shmem->vaddr;
+-		drm_gem_shmem_vunmap(&shmem->base, &map);
+-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
+-		map.vaddr = shmem->vaddr;
+-		drm_gem_shmem_vunmap(shmem, &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-		map.vaddr = shmem->vaddr;
+-		drm_gem_shmem_vunmap(&shmem->base, &map);
+-#else
+-		drm_gem_shmem_vunmap(&shmem->base, shmem->vaddr);
+-#endif
+-	}
+-	mutex_unlock(&ud->send_lock);
+-}
++#include <drm/drm_file.h>
++/*
++ * EX6 0.7.2. KMS, the USB device and the renderer file have independent
++ * lifetimes. Each cached framebuffer owns one GEM reference. Renderer
++ * handles belong to the calling file, never to the KMS commit thread.
++ */
++struct aic_renderer {
++	struct drm_gem_object *obj[2];
++	u32 handle[2];
++};
+ 
+-static void aic_ud_vunmap_all_shmem(struct aic_ud_dev *ud)
++void aic_ud_postclose(struct drm_device *dev, struct drm_file *file)
+ {
+-	int i;
++	struct aic_ud_dev *ud = to_aic_ud(dev);
++	struct aic_renderer *r = file->driver_priv;
+ 
+-	for (i = 0; i < MAX_SHMEM_NUM; i++) {
+-		if (ud->shmem[i]) {
+-			aic_ud_vunmap_one_shmem(ud, ud->shmem[i]);
+-			ud->shmem_cnt--;
+-			ud->shmem[i] = NULL;
++	if (!r)
++		return;
++	mutex_lock(&ud->fb_lock);
++	if (ud->renderer == r) {
++		ud->renderer = NULL;
++		ud->render_is_online = false;
++		complete_all(&ud->wait_update_done);
++	}
++	mutex_unlock(&ud->fb_lock);
++	/* DRM has already torn down this file's handle table. */
++	drm_gem_object_put(r->obj[0]);
++	drm_gem_object_put(r->obj[1]);
++	kfree(r);
++}
++
++/* Caller holds fb_lock and a live ioctl reference to file. */
++static int aic_ud_export_fb(struct aic_ud_dev *ud, struct drm_file *file,
++			    struct aic_ud_gem_info *info)
++{
++	struct aic_renderer *r = file->driver_priv;
++	int slot = ud->cur_fb_id;
++	struct drm_gem_object *obj = ud->fb_obj[slot];
++	struct drm_gem_object *old = r->obj[slot], *lookup;
++	u32 handle;
++	int ret;
++
++	if (!obj)
++		return -EAGAIN;
++	*info = ud->fb_info[slot];
++	if (old) {
++		lookup = drm_gem_object_lookup(file, r->handle[slot]);
++		if (lookup == old && old == obj) {
++			drm_gem_object_put(lookup);
++			info->handle = r->handle[slot];
++			return 0;
+ 		}
++		if (lookup == old)
++			drm_gem_handle_delete(file, r->handle[slot]);
++		drm_gem_object_put(lookup);
++		r->obj[slot] = NULL;
++		drm_gem_object_put(old);
+ 	}
++	ret = drm_gem_handle_create(file, obj, &handle);
++	if (ret)
++		return ret;
++	drm_gem_object_get(obj);
++	r->obj[slot] = obj;
++	r->handle[slot] = handle;
++	info->handle = handle;
++	return 0;
  }
  
-+/* EX6 Native 2026-12-28: read-only aggregate USB submission counters.
-+ * A submission is neither a USB completion nor a panel refresh. */
-+#include <linux/moduleparam.h>
-+static atomic64_t ex6_submitted = ATOMIC64_INIT(0);
-+static atomic64_t ex6_bytes = ATOMIC64_INIT(0);
-+static atomic64_t ex6_failed = ATOMIC64_INIT(0);
-+static int ex6_count_get(char *buf, const struct kernel_param *kp)
-+{
-+	return scnprintf(buf, PAGE_SIZE, "%lld\n",
-+			 (long long)atomic64_read(kp->arg));
-+}
-+static const struct kernel_param_ops ex6_count_ops = { .get = ex6_count_get };
-+module_param_cb(submitted, &ex6_count_ops, &ex6_submitted, 0444);
-+module_param_cb(payload_bytes, &ex6_count_ops, &ex6_bytes, 0444);
-+module_param_cb(failed, &ex6_count_ops, &ex6_failed, 0444);
-+
- /* Transfer one frame data */
- int aic_ud_send_frame(struct aic_ud_dev *ud, void *buf, u32 size)
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0))
+-void aic_ud_gem_close_object(struct drm_gem_object *gem, struct drm_file *file)
+-{
+-	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(gem);
+-	struct aic_ud_dev *ud = to_aic_ud(gem->dev);
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	DRM_DEBUG("close shmem %#lx (%d)\n", (long)shmem, refcount_read(&shmem->vmap_use_count));
+-#else
+-	DRM_DEBUG("close shmem %#lx (%d)\n", (long)shmem, shmem->vmap_use_count);
+-#endif
+-	aic_ud_vunmap_one_shmem(ud, shmem);
+-}
+-#endif
+-
+-int aic_ud_ioctl_wait_update(struct drm_device *dev, void *data,
+-			     struct drm_file *file_priv)
++int aic_ud_ioctl_wait_update(struct drm_device *dev, void *data, struct drm_file *file)
  {
-@@ -70,16 +86,21 @@
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	int ret = 0, idx, fb_id;
+-	struct aic_ud_gem_info *info;
++	bool first;
++	int idx, ret = -EAGAIN;
  
- 	/* Transfer the whole FrameBuffer */
- 	if (aic_ud_send_frame_head(ud, size))
+-	if (!drm_dev_enter(dev, &idx)) {
+-		aic_ud_vunmap_all_shmem(ud);
++	if (!drm_dev_enter(dev, &idx))
+ 		return -ENODEV;
+-	}
+-
+-	if (!ud->render_is_online) {
+-		ud->render_is_online = true;
+-
+-		/*
+-		 * Return the frame recorded while the render was offline,
+-		 * so the first frame is not lost when the UI keeps idle.
+-		 */
+-		if (ud->fb_obj[ud->cur_fb_id])
+-			goto fill_info;
+-	}
+-
+-	/* Wait for the next handle_damage event */
+-	if (!wait_for_completion_timeout(&ud->wait_update_start, msecs_to_jiffies(1000))) {
+-		ret = -EAGAIN;
+-		goto out;
+-	}
+-
+-fill_info:
+-	fb_id = ud->cur_fb_id;
+-	info = &ud->fb_info[fb_id];
+-
+-	if (ud->fb_obj[fb_id] && !info->handle) {
+-		drm_gem_handle_create(file_priv, ud->fb_obj[fb_id], &info->handle);
+-		ud->dfile = file_priv;
+-		DRM_DEBUG("Create handle %d\n", info->handle);
+-	}
+-
+-	memcpy(data, info, sizeof(struct aic_ud_gem_info));
+ 
++	mutex_lock(&ud->fb_lock);
++	if (!file->driver_priv)
++		file->driver_priv = kzalloc(sizeof(struct aic_renderer), GFP_KERNEL);
++	if (!file->driver_priv) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	if (ud->renderer && ud->renderer != file->driver_priv) {
++		ret = -EBUSY;
++		goto unlock;
++	}
++	ud->renderer = file->driver_priv;
++	first = !ud->render_is_online;
++	ud->render_is_online = true;
++	if (!first || !ud->fb_obj[ud->cur_fb_id]) {
++		mutex_unlock(&ud->fb_lock);
++		if (!wait_for_completion_timeout(&ud->wait_update_start, HZ))
++			goto out;
++		mutex_lock(&ud->fb_lock);
++	}
++	ret = aic_ud_export_fb(ud, file, data);
++unlock:
++	mutex_unlock(&ud->fb_lock);
+ out:
+ 	drm_dev_exit(idx);
+-
+ 	return ret;
+ }
+ 
+-int aic_ud_ioctl_update_done(struct drm_device *dev, void *data,
+-			     struct drm_file *file_priv)
++int aic_ud_ioctl_update_done(struct drm_device *dev, void *data, struct drm_file *file)
+ {
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	int idx;
++	int idx, ret = -EBADF;
+ 
+-	// DRM_INFO("%s() - Update done\n", __func__);
+-	complete(&ud->wait_update_done);
+-
+-	if (!drm_dev_enter(dev, &idx)) {
+-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
++	if (!drm_dev_enter(dev, &idx))
+ 		return -ENODEV;
++	mutex_lock(&ud->fb_lock);
++	if (ud->renderer && ud->renderer == file->driver_priv) {
++		complete(&ud->wait_update_done);
++		ret = 0;
+ 	}
+-
++	mutex_unlock(&ud->fb_lock);
+ 	drm_dev_exit(idx);
+-	return 0;
++	return ret;
+ }
+ 
+-int aic_ud_ioctl_render_done(struct drm_device *dev, void *data,
+-			     struct drm_file *file_priv)
++static int aic_ud_send_object(struct aic_ud_dev *ud, struct drm_gem_object *obj,
++			      u32 len)
+ {
+-	struct aic_ud_gem_info *info = data;
+-	struct drm_gem_object *obj = NULL;
+-	struct drm_gem_shmem_object *shmem = NULL;
+-	struct aic_ud_dev *ud = to_aic_ud(dev);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
+-	struct iosys_map map = {0};
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-	struct dma_buf_map map = {0};
+-#endif
+-	int ret = 0, idx;
+-
+-	if (!ud->render_is_online) {
+-		DRM_INFO("%s() - Maybe render exit!\n", __func__);
+-		return -EBADF;
+-	}
+-
+-	if (!drm_dev_enter(dev, &idx)) {
+-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
+-		return -ENODEV;
+-	}
++	struct iosys_map map = { };
++	int ret;
+ 
+-	DRM_DEBUG("%s() - Render done\n", __func__);
+-
+-	obj = drm_gem_object_lookup(file_priv, info->handle);
+-	if (!obj) {
+-		DRM_DEV_ERROR(dev->dev, "Failed to find GEM obj by handle %d\n", info->handle);
+-		drm_dev_exit(idx);
++	if (!len || len > obj->size || len > INT_MAX)
+ 		return -EINVAL;
+-	}
+ 	mutex_lock(&ud->send_lock);
+-
+-	shmem = to_drm_gem_shmem_obj(obj);
+-	if (!shmem->vaddr) {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-		if (drm_gem_shmem_vmap_locked(shmem, &map)) {
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+-		if (drm_gem_shmem_vmap(shmem, &map)) {
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
+-		if (drm_gem_shmem_vmap(&shmem->base, &map)) {
+-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
+-		if (drm_gem_shmem_vmap(shmem, &map)) {
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-		if (drm_gem_shmem_vmap(&shmem->base, &map)) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
++	ret = drm_gem_vmap(obj, &map);
+ #else
+-		shmem->vaddr = drm_gem_shmem_vmap(obj);
++	ret = drm_gem_vmap_unlocked(obj, &map);
+ #endif
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-			DRM_DEV_ERROR(dev->dev, "Failed to vmap %d\n", info->handle);
+-			drm_gem_object_put(obj);
+-			drm_dev_exit(idx);
+-			return -EINVAL;
+-		}
++	if (!ret) {
++		if (map.is_iomem || !map.vaddr)
++			ret = -EIO;
++		else
++			ret = aic_ud_send_frame(ud, map.vaddr, len);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
++		drm_gem_vunmap(obj, &map);
++#else
++		drm_gem_vunmap_unlocked(obj, &map);
+ #endif
+ 	}
+-
+-	aic_ud_send_frame(to_aic_ud(dev), shmem->vaddr, info->size);
+-
+-	drm_gem_object_put(obj);
+ 	mutex_unlock(&ud->send_lock);
+-
+-	drm_dev_exit(idx);
+-	DRM_DEBUG("Send out %d data by handle %d\n", info->size, info->handle);
+ 	return ret;
+ }
+ 
+-int aic_ud_ioctl_gem_create(struct drm_device *dev, void *data,
+-			    struct drm_file *file_priv)
++int aic_ud_ioctl_render_done(struct drm_device *dev, void *data, struct drm_file *file)
+ {
+-	struct aic_ud_gem_info *info = data;
+-	struct drm_gem_shmem_object *shmem = NULL;
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	int ret = 0, idx;
+-
+-	if (ud->shmem_cnt >= MAX_SHMEM_NUM) {
+-		DRM_ERROR("Exceed the max number of shmem!\n");
+-		return -ENOMEM;
+-	}
++	struct aic_ud_gem_info *info = data;
++	struct drm_gem_object *obj;
++	int idx, ret = -EINVAL;
+ 
+-	if (!drm_dev_enter(dev, &idx)) {
+-		aic_ud_vunmap_all_shmem(to_aic_ud(dev));
++	if (!drm_dev_enter(dev, &idx))
+ 		return -ENODEV;
++	obj = drm_gem_object_lookup(file, info->handle);
++	if (obj) {
++		if (!obj->import_attach)
++			ret = aic_ud_send_object(ud, obj, info->size);
++		drm_gem_object_put(obj);
+ 	}
++	drm_dev_exit(idx);
++	return ret;
++}
++
++int aic_ud_ioctl_gem_create(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct aic_ud_gem_info *info = data;
++	struct drm_gem_shmem_object *shmem;
++	int ret, idx;
+ 
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
+ 	shmem = drm_gem_shmem_create(dev, info->size);
+ 	if (IS_ERR(shmem)) {
+ 		ret = PTR_ERR(shmem);
+-		goto out;
++	} else {
++		ret = drm_gem_handle_create(file, &shmem->base, &info->handle);
++		if (!ret)
++			info->offset = drm_vma_node_offset_addr(&shmem->base.vma_node);
++		drm_gem_object_put(&shmem->base);
+ 	}
+-
+-	ret = drm_gem_handle_create(file_priv, &shmem->base, &info->handle);
+-	drm_gem_object_put(&shmem->base);
+-	if (ret)
+-		goto out;
+-
+-	info->offset = drm_vma_node_offset_addr(&shmem->base.vma_node);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
+-		  (long)shmem, refcount_read(&shmem->vmap_use_count), info->handle);
+-#else
+-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
+-		  (long)shmem, shmem->vmap_use_count, info->handle);
+-#endif
+-
+-	ud->shmem[ud->shmem_cnt++] = shmem;
+-out:
+ 	drm_dev_exit(idx);
+ 	return ret;
+ }
+ 
+-static int aic_ud_free_prev_fb(struct aic_ud_dev *ud, int fb_id)
+-{
+-	if (!ud->fb_obj[fb_id])
+-		return 0;
+-
+-	drm_gem_free_mmap_offset(ud->fb_obj[fb_id]);
+-	if (ud->dfile)
+-		drm_gem_handle_delete(ud->dfile, ud->fb_info[fb_id].handle);
+-
+-	ud->dfile = NULL;
+-	ud->fb_obj[fb_id] = NULL;
+-	ud->fb_info[fb_id].handle = 0;
+-	return 0;
+-}
+-
+-int aic_ud_ioctl_gem_destroy(struct drm_device *dev, void *data,
+-			     struct drm_file *file_priv)
++int aic_ud_ioctl_gem_destroy(struct drm_device *dev, void *data, struct drm_file *file)
+ {
+-	struct drm_gem_shmem_object *shmem = NULL;
+-	struct aic_ud_dev *ud = to_aic_ud(dev);
+ 	struct aic_ud_gem_info *info = data;
+-	struct drm_gem_object *obj = NULL;
+ 
+-	obj = drm_gem_object_lookup(file_priv, info->handle);
+-	if (unlikely(!obj)) {
+-		DRM_ERROR("Failed to find GEM obj by handle %d\n", info->handle);
 -		return -1;
-+		goto failed;
+-	}
+-
+-	shmem = to_drm_gem_shmem_obj(obj);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
+-		  (long)shmem, refcount_read(&shmem->vmap_use_count), info->handle);
+-#else
+-	DRM_DEBUG("%s() - shmem obj: %#lx (%d), handle: %d\n", __func__,
+-		  (long)shmem, shmem->vmap_use_count, info->handle);
+-#endif
+-	aic_ud_vunmap_one_shmem(ud, shmem);
+-	ud->shmem_cnt--;
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+-	drm_gem_shmem_free(shmem);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
+-	drm_gem_shmem_free_object(obj);
+-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
+-	drm_gem_shmem_free(shmem);
+-#else
+-	drm_gem_shmem_free_object(obj);
+-#endif
+-	if (ud->render_is_online) {
+-		ud->render_is_online = false;
+-		aic_ud_free_prev_fb(ud, 0);
+-		aic_ud_free_prev_fb(ud, 1);
+-	}
+-
+-	return 0;
++	/* Release this file's handle. DRM owns the mapping and final free. */
++	return drm_gem_handle_delete(file, info->handle);
+ }
  
- 	for (pos = 0; pos < size; pos += MAX_TRANSFER) {
- 		int len = min_t(int, MAX_TRANSFER, size - pos);
++/* All reads and replacements of the two slots are under fb_lock. */
+ static int aic_ud_record_cur_fb(struct aic_ud_dev *ud, struct drm_framebuffer *fb)
+ {
+-	struct drm_gem_object *obj = fb->obj[0];
+-	struct aic_ud_gem_info *info = NULL;
+-	int ret = 0, fb_id = ud->cur_fb_id;
+-
+-	if (ud->fb_obj[fb_id] == obj)
+-		return 0; /* It's already recorded */
+-
+-	if (ud->fb_obj[!fb_id] == obj) {
+-		ud->cur_fb_id = !ud->cur_fb_id;
+-		return 0; /* Switch to another FB object */
+-	}
+-
+-	if (obj->import_attach)
+-		DRM_INFO("FB obj: %#lx, dma_buf: %#lx, import: %#lx (dma %#lx), size: %#lx / %#x\n",
+-			 (long)obj, (long)obj->dma_buf, (long)obj->import_attach, (long)obj->import_attach->dmabuf,
+-			 (long)obj->size, ud->fb_size);
+-
+-	else
+-		DRM_INFO("FB obj: %#lx, dma_buf: %#lx, import: %#lx, size: %#lx / %#x\n",
+-			 (long)obj, (long)obj->dma_buf, (long)obj->import_attach,
+-			 (long)obj->size, ud->fb_size);
+-
+-	if (!ud->fb_obj[fb_id]) {
+-		/* The current object is empty */
+-		info = &ud->fb_info[fb_id];
+-	} else if (!ud->fb_obj[!fb_id]) {
+-		/* The other object is empty */
+-		fb_id = !fb_id;
+-		info = &ud->fb_info[fb_id];
+-	} else {
+-		/* Release one object space */
+-		fb_id = !fb_id;
+-		aic_ud_free_prev_fb(ud, fb_id);
+-		info = &ud->fb_info[fb_id];
+-	}
+-	ud->fb_obj[fb_id] = obj;
+-	ud->cur_fb_id = fb_id;
+-
+-	if (obj->import_attach && !obj->dma_buf)
+-		obj->dma_buf = obj->import_attach->dmabuf;
+-
+-	/* Make it mmapable */
+-	ret = drm_gem_create_mmap_offset(obj);
+-	if (ret) {
+-		dev_err(obj->dev->dev, "Could not allocate mmap offset\n");
+-		return -1;
+-	}
+-	info->width  = fb->width;
+-	info->height = fb->height;
+-	info->pitch  = fb->pitches[0];
+-	info->size   = info->pitch * info->height;
+-	info->offset = drm_vma_node_offset_addr(&obj->vma_node);
+-	info->flag   = AIC_UD_FB_IS_CHANGED; /* Notify userspace do mmap() */
+-	info->handle = 0; /* Create it in aic_ud_ioctl_wait_update() later */
+-	DRM_INFO("Record to FB obj %d: %#lx, size: %ld, offset: %#lx\n", fb_id,
+-		 (long)obj, (long)obj->size, (long)info->offset);
+-
++	struct drm_gem_object *obj = fb->obj[0], *old;
++	int slot = ud->cur_fb_id, ret;
++	struct aic_ud_gem_info info = {
++		.width = fb->width, .height = fb->height, .pitch = fb->pitches[0],
++		.flag = AIC_UD_FB_IS_CHANGED,
++	};
++
++	if (!obj || obj->dev != &ud->drm ||
++	    check_mul_overflow(info.pitch, info.height, &info.size) ||
++	    info.size > obj->size)
++		return -EINVAL;
++	if (ud->fb_obj[slot] != obj && ud->fb_obj[slot])
++		slot ^= 1;
++	old = ud->fb_obj[slot];
++	if (old != obj) {
++		ret = drm_gem_create_mmap_offset(obj);
++		if (ret)
++			return ret;
++		drm_gem_object_get(obj);
++		ud->fb_obj[slot] = obj;
++		drm_gem_object_put(old);
++	}
++	info.offset = drm_vma_node_offset_addr(&obj->vma_node);
++	ud->fb_info[slot] = info;
++	ud->cur_fb_id = slot;
+ 	return 0;
+ }
  
- 		if (aic_ud_transfer(ud, (char *)buf, pos, len))
--			return -1;
-+			goto failed;
+-static int aic_ud_handle_damage(struct drm_framebuffer *fb, int x, int y,
+-				int width, int height)
++static int aic_ud_handle_damage(struct drm_framebuffer *fb)
+ {
+-	struct drm_device *dev = fb->dev;
+-	struct aic_ud_dev *ud = to_aic_ud(dev);
+-	struct dma_buf_attachment *import_attach = fb->obj[0]->import_attach;
+-	int ret, tmp_ret;
+-	void *vaddr = NULL;
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0))
+-	struct iosys_map map = {0};
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-	struct dma_buf_map map = {0};
+-#endif
+-
+-	if (ud->dev_para.media_format == PIXEL_ENCODE_JPEG ||
+-	    ud->dev_para.media_format == PIXEL_ENCODE_H264) {
+-		if (!ud->render_is_online) {
+-			/*
+-			 * Keep the latest FB recorded while the render is
+-			 * offline, the first WAIT_UPDATE will return it.
+-			 */
+-			aic_ud_record_cur_fb(ud, fb);
+-			return 0;
+-		}
+-
+-		if (!ud->authenticated)
+-			return 0;
+-
+-		aic_ud_record_cur_fb(ud, fb);
+-
+-		complete(&ud->wait_update_start);
++	struct aic_ud_dev *ud = to_aic_ud(fb->dev);
++	struct drm_gem_object *obj = fb->obj[0];
++	bool notify;
++	int ret;
+ 
+-		if (!wait_for_completion_timeout(&ud->wait_update_done,
+-						 msecs_to_jiffies(500))) {
+-			DRM_INFO("Update-done timeout! Maybe render is offline\n");
+-			ud->render_is_online = false;
++	if (!obj)
++		return -EINVAL;
++	if (ud->dev_para.media_format != PIXEL_ENCODE_JPEG &&
++	    ud->dev_para.media_format != PIXEL_ENCODE_H264) {
++		if (obj->import_attach) {
++			ret = dma_buf_begin_cpu_access(obj->import_attach->dmabuf, DMA_FROM_DEVICE);
++			if (ret)
++				return ret;
+ 		}
+-
+-		return 0;
+-	}
+-
+-	if (import_attach) {
+-		ret = dma_buf_begin_cpu_access(import_attach->dmabuf,
+-					       DMA_FROM_DEVICE);
+-		if (ret)
+-			return ret;
++		ret = aic_ud_send_object(ud, obj, ud->fb_size);
++		if (obj->import_attach)
++			dma_buf_end_cpu_access(obj->import_attach->dmabuf, DMA_FROM_DEVICE);
++		return ret;
  	}
  
-+	atomic64_add(size, &ex6_bytes);
-+	atomic64_inc(&ex6_submitted);
- 	return 0;
-+failed:
-+	atomic64_inc(&ex6_failed);
-+	return -1;
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-	drm_gem_vmap(fb->obj[0], &map);
+-	vaddr = map.vaddr;
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
+-	drm_gem_vmap_unlocked(fb->obj[0], &map);
+-	vaddr = map.vaddr;
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+-	drm_gem_shmem_vmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
+-	vaddr = map.vaddr;
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
+-	drm_gem_shmem_vmap(fb->obj[0], &map);
+-	vaddr = map.vaddr;
+-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
+-	drm_gem_shmem_vmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
+-	vaddr = map.vaddr;
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-	drm_gem_shmem_vmap(fb->obj[0], &map);
+-	vaddr = map.vaddr;
+-#else
+-	vaddr = drm_gem_shmem_vmap(fb->obj[0]);
+-#endif
+-	if (IS_ERR(vaddr)) {
+-		DRM_ERROR("failed to vmap fb\n");
+-		goto out_dma_buf_end_cpu_access;
+-	}
+-
+-	aic_ud_send_frame(to_aic_ud(dev), vaddr, ud->fb_size);
+-	if (vaddr) {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+-		drm_gem_vunmap(fb->obj[0], &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
+-		drm_gem_vunmap_unlocked(fb->obj[0], &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0))
+-		drm_gem_shmem_vunmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0))
+-		drm_gem_shmem_vunmap(fb->obj[0], &map);
+-#elif (LINUX_VERSION_CODE > KERNEL_VERSION(5, 15, 60))
+-		drm_gem_shmem_vunmap(to_drm_gem_shmem_obj(fb->obj[0]), &map);
+-#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+-		drm_gem_shmem_vunmap(fb->obj[0], &map);
+-#else
+-		drm_gem_shmem_vunmap(fb->obj[0], vaddr);
+-#endif
++	mutex_lock(&ud->fb_lock);
++	ret = aic_ud_record_cur_fb(ud, fb);
++	notify = !ret && ud->render_is_online && READ_ONCE(ud->authenticated);
++	if (notify) {
++		reinit_completion(&ud->wait_update_done);
++		complete(&ud->wait_update_start);
+ 	}
+-
+-out_dma_buf_end_cpu_access:
+-	if (import_attach) {
+-		tmp_ret = dma_buf_end_cpu_access(import_attach->dmabuf,
+-						 DMA_FROM_DEVICE);
+-		if (tmp_ret && !ret)
+-			ret = tmp_ret; /* only update ret if not set yet */
++	mutex_unlock(&ud->fb_lock);
++	if (notify && !wait_for_completion_timeout(&ud->wait_update_done, HZ / 2)) {
++		mutex_lock(&ud->fb_lock);
++		ud->render_is_online = false;
++		try_wait_for_completion(&ud->wait_update_start);
++		mutex_unlock(&ud->fb_lock);
+ 	}
+-
+ 	return ret;
  }
  
- static int aic_ud_get_edid_block(void *data, u8 *buf, unsigned int block,
+@@ -537,14 +332,24 @@
+ 			       struct drm_plane_state *plane_state)
+ {
+ 	struct drm_framebuffer *fb = plane_state->fb;
++	int idx;
++
++	if (!fb || !drm_dev_enter(pipe->crtc.dev, &idx))
++		return;
+ 
+ 	aic_ud_set_power_state(to_aic_ud(pipe->crtc.dev), POWER_STATE_ENTER_D0);
+-	aic_ud_handle_damage(fb, 0, 0, fb->width, fb->height);
++	aic_ud_handle_damage(fb);
++	drm_dev_exit(idx);
+ }
+ 
+ static void aic_ud_pipe_disable(struct drm_simple_display_pipe *pipe)
+ {
++	int idx;
++
++	if (!drm_dev_enter(pipe->crtc.dev, &idx))
++		return;
+ 	aic_ud_set_power_state(to_aic_ud(pipe->crtc.dev), POWER_STATE_EXIT_D0);
++	drm_dev_exit(idx);
+ }
+ 
+ static void aic_ud_pipe_update(struct drm_simple_display_pipe *pipe,
+@@ -559,14 +364,11 @@
+ 	if (!fb)
+ 		return;
+ 
+-	if (!drm_dev_enter(drm, &idx)) {
+-		aic_ud_vunmap_all_shmem(to_aic_ud(drm));
++	if (!drm_dev_enter(drm, &idx))
+ 		return;
+-	}
+ 
+ 	if (drm_atomic_helper_damage_merged(old_plane_state, state, &rect))
+-		aic_ud_handle_damage(fb, rect.x1, rect.y1, rect.x2 - rect.x1,
+-				     rect.y2 - rect.y1);
++		aic_ud_handle_damage(fb);
+ 
+ 	drm_dev_exit(idx);
+ }
+@@ -680,6 +482,7 @@
+ 	init_completion(&ud->wait_update_start);
+ 	init_completion(&ud->wait_update_done);
+ 	mutex_init(&ud->send_lock);
++	mutex_init(&ud->fb_lock);
+ 
+ 	drm_mode_config_reset(dev);
+ 	return 0;
+@@ -689,11 +492,16 @@
+ {
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+ 
+-	aic_ud_vunmap_all_shmem(ud);
+-	aic_ud_free_prev_fb(ud, 0);
+-	aic_ud_free_prev_fb(ud, 1);
++	int i;
+ 
++	mutex_lock(&ud->fb_lock);
+ 	ud->render_is_online = false;
++	for (i = 0; i < ARRAY_SIZE(ud->fb_obj); i++) {
++		struct drm_gem_object *obj = ud->fb_obj[i];
+ 
++		ud->fb_obj[i] = NULL;
++		drm_gem_object_put(obj);
++	}
++	mutex_unlock(&ud->fb_lock);
+ 	return 0;
+ }
+--- a/aic_drm_ud_main.c
++++ b/aic_drm_ud_main.c
+@@ -89,7 +89,7 @@
+ 		usb_free_coherent(urb->dev, ud->urbs.size,
+ 				  urb->transfer_buffer, urb->transfer_dma);
+ 		usb_free_urb(urb);
+-		kfree(node);
++		kfree(unode);
+ 	}
+ 	ud->urbs.count = 0;
+ }
+@@ -134,8 +134,8 @@
+ 			kfree(unode);
+ 			usb_free_urb(urb);
+ 			if (size > PAGE_SIZE) {
+-				size /= 2;
+ 				aic_ud_free_urb_list(dev);
++				size /= 2;
+ 				goto retry;
+ 			}
+ 			break;
+@@ -176,8 +176,10 @@
+ 
+ 	spin_lock_irq(&ud->urbs.lock);
+ 
+-	if (WARN_ON(list_empty(&ud->urbs.list)))
++	if (WARN_ON(list_empty(&ud->urbs.list))) {
++		spin_unlock_irq(&ud->urbs.lock);
+ 		goto error;
++	}
+ 	entry = ud->urbs.list.next;
+ 	list_del_init(entry);
+ 	ud->urbs.available--;
+@@ -202,7 +204,10 @@
+ 	}
+ 
+ 	urb->transfer_buffer_length = len; /* set to actual payload len */
++	usb_anchor_urb(urb, &ud->submitted);
+ 	ret = usb_submit_urb(urb, GFP_ATOMIC);
++	if (ret)
++		usb_unanchor_urb(urb);
+ error:
+ 	if (ret) {
+ 		aic_ud_urb_completion(urb); /* because no one else will */
+@@ -236,6 +241,7 @@
+ 	struct device *dmadev;
+ 	int ret = -ENOMEM;
+ 
++	init_usb_anchor(&ud->submitted);
+ 	dmadev = usb_intf_get_dma_device(to_usb_interface(dev->dev));
+ 	if (dmadev) {
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
+@@ -278,6 +284,7 @@
+ 	struct aic_ud_dev *ud = to_aic_ud(dev);
+ #endif
+ 
++	usb_kill_anchored_urbs(&to_aic_ud(dev)->submitted);
+ 	aic_ud_free_urb_list(dev);
+ 	aic_ud_modeset_free(dev);
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 16, 0))
+--- a/aic_drm_ud_connector.h
++++ b/aic_drm_ud_connector.h
+@@ -15,9 +15,6 @@
+ struct aic_ud_drm_con {
+ 	struct drm_connector connector;
+ 	struct edid *edid;
+-	struct urb urb_in;
+-	struct urb urb_out;
+-	struct completion complete;
+ };
+ 
+ #endif //__AIC_DRM_UD_CONNECTOR_H__
+--- a/aic_drm_ud_drv.h
++++ b/aic_drm_ud_drv.h
+@@ -34,7 +34,6 @@
+ #define FREE_URB_TIMEOUT	(HZ * 2)
+ 
+ #define MAX_TRANSFER		(PAGE_SIZE * 64)
+-#define MAX_SHMEM_NUM		16
+ 
+ struct aic_ud_dev;
+ 
+@@ -73,17 +72,16 @@
+ 	int fb_size;
+ 	int authenticated;
+ 	struct aic_ud_dev_para dev_para;
+-	struct aic_ud_drm_con *ud_con;
+ 
+ 	struct urb_list urbs;
++	struct usb_anchor submitted;
+ 
+ 	bool render_is_online;
+ 	struct work_struct power_work;
+ 	int power_state;
+ 
+-	struct drm_file *dfile;
+-	struct drm_gem_shmem_object *shmem[MAX_SHMEM_NUM];
+-	u32    shmem_cnt;
++	struct aic_renderer *renderer;
++	struct mutex fb_lock;
+ 
+ 	struct completion wait_update_start;
+ 	struct completion wait_update_done;
+@@ -94,7 +92,7 @@
+ 
+ int aic_ud_modeset_init(struct drm_device *dev);
+ int aic_ud_modeset_free(struct drm_device *dev);
+-void aic_ud_gem_close_object(struct drm_gem_object *gem, struct drm_file *file);
++void aic_ud_postclose(struct drm_device *dev, struct drm_file *file);
+ 
+ struct drm_connector *aic_ud_connector_init(struct drm_device *dev);
+ 

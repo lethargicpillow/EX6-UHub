@@ -87,15 +87,33 @@ if [[ ${1:-} != --user-only ]];then
             echo 'Secure Boot requires a trusted module signature. Boot settings were not changed.' >&2;exit 1
         fi
     fi
-    sed "s/@PORT@/$port/" packaging/phanteks-ex6-drm.service > "$tmp/phanteks-ex6-drm.service"
-    sudo install -Dm644 "$ko" "/usr/local/lib/phanteks-ex6/$kernel/aic_drm_ud.ko"
-    sudo install -m644 "$tmp/phanteks-ex6-drm.service" /etc/systemd/system/
+    sysdir=/usr/local/lib/phanteks-ex6/0.7.2
+    [[ $(modinfo -F version "$ko") == 0.7.2 ]] || { echo 'Unpatched DRM module rejected.' >&2;exit 1; }
+    for unit in phanteks-ex6-drm.service phanteks-ex6-panel.service;do
+        sed -e "s/@PORT@/$port/g" -e "s/@UID@/$UID/g" "packaging/$unit" > "$tmp/$unit"
+    done
+    # A fallback boot must not load a copy installed by an older release.
+    for mod in modules/*/aic_drm_ud.ko;do
+        ver=${mod%/*}
+        ver=${ver##*/}
+        [[ $ver == "$kernel" || ! -d /lib/modules/$ver ]] && continue
+        [[ $(modinfo -F version "$mod") == 0.7.2 && $(modinfo -F vermagic "$mod" | cut -d' ' -f1) == "$ver" ]] || exit 1
+        sudo install -Dm644 "$mod" "$sysdir/$ver/aic_drm_ud.ko"
+    done
+    sudo install -Dm644 "$ko" "$sysdir/$kernel/aic_drm_ud.ko"
+    sudo install -Dm755 ex6-monitor "$sysdir/ex6-monitor"
+    sudo install -m644 "$tmp/phanteks-ex6-drm.service" "$tmp/phanteks-ex6-panel.service" /etc/systemd/system/
     sudo systemctl daemon-reload
     sudo systemctl enable phanteks-ex6-drm.service
+    sudo systemctl enable --now phanteks-ex6-panel.service
     if [[ ! -d /sys/module/aic_drm_ud ]];then sudo systemctl restart phanteks-ex6-drm.service;fi
-    if [[ ! -r /sys/module/aic_drm_ud/parameters/ex6_port || $(cat /sys/module/aic_drm_ud/parameters/ex6_port) != "$port" ]];then
-        echo 'Could not confirm the USB port. Reboot and check systemctl status phanteks-ex6-drm.' >&2;exit 1
+    if [[ $(cat /sys/module/aic_drm_ud/version 2>/dev/null || true) != 0.7.2 ||
+          $(cat /sys/module/aic_drm_ud/parameters/ex6_port 2>/dev/null || true) != "$port" ]];then
+        echo 'Installed. Reboot before using Third monitor. The old module was not unloaded.'
+        exit 0
     fi
-    echo "DRM · $kernel · USB $port · ready"
+    echo "DRM 0.7.2 · $kernel · USB $port · ready"
+else
+    echo 'User-only update. To replace the kernel driver and install shutdown blanking, run the full installer.'
 fi
 echo "Installed. Open Phanteks EX6 Max from KDE or run $app/start"

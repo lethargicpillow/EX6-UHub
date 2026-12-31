@@ -15,7 +15,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-const HELP: &str = "ex6 0.7.1 • Phanteks EX6 Max
+const HELP: &str = "ex6 0.7.2 • Phanteks EX6 Max
   ex6 scan | info | sensors | live
   ex6 dashboard [--brightness 10..100] [--widgets cpu,load,gpu]
       [--colors 38CDFA,5FE6AC,FFA45E] [--background 0A111B | --image FILE]

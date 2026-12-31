@@ -89,7 +89,7 @@ static void aic_ud_free_urb_list(struct drm_device *dev)
 		usb_free_coherent(urb->dev, ud->urbs.size,
 				  urb->transfer_buffer, urb->transfer_dma);
 		usb_free_urb(urb);
-		kfree(node);
+		kfree(unode);
 	}
 	ud->urbs.count = 0;
 }
@@ -134,8 +134,8 @@ retry:
 			kfree(unode);
 			usb_free_urb(urb);
 			if (size > PAGE_SIZE) {
-				size /= 2;
 				aic_ud_free_urb_list(dev);
+				size /= 2;
 				goto retry;
 			}
 			break;
@@ -176,8 +176,10 @@ struct urb *aic_ud_get_urb(struct drm_device *dev)
 
 	spin_lock_irq(&ud->urbs.lock);
 
-	if (WARN_ON(list_empty(&ud->urbs.list)))
+	if (WARN_ON(list_empty(&ud->urbs.list))) {
+		spin_unlock_irq(&ud->urbs.lock);
 		goto error;
+	}
 	entry = ud->urbs.list.next;
 	list_del_init(entry);
 	ud->urbs.available--;
@@ -202,7 +204,10 @@ int aic_ud_submit_urb(struct drm_device *dev, struct urb *urb, size_t len)
 	}
 
 	urb->transfer_buffer_length = len; /* set to actual payload len */
+	usb_anchor_urb(urb, &ud->submitted);
 	ret = usb_submit_urb(urb, GFP_ATOMIC);
+	if (ret)
+		usb_unanchor_urb(urb);
 error:
 	if (ret) {
 		aic_ud_urb_completion(urb); /* because no one else will */
@@ -236,6 +241,7 @@ int aic_ud_init(struct aic_ud_dev *ud)
 	struct device *dmadev;
 	int ret = -ENOMEM;
 
+	init_usb_anchor(&ud->submitted);
 	dmadev = usb_intf_get_dma_device(to_usb_interface(dev->dev));
 	if (dmadev) {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0))
@@ -278,6 +284,7 @@ int aic_ud_drop_usb(struct drm_device *dev)
 	struct aic_ud_dev *ud = to_aic_ud(dev);
 #endif
 
+	usb_kill_anchored_urbs(&to_aic_ud(dev)->submitted);
 	aic_ud_free_urb_list(dev);
 	aic_ud_modeset_free(dev);
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 16, 0))

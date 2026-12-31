@@ -9,6 +9,7 @@
 #include <linux/module.h>
 
 #include <drm/drm_crtc_helper.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_file.h>
@@ -213,6 +214,7 @@ static struct drm_driver aic_ud_drm_driver = {
 	.gem_vm_ops		= &aic_gem_vm_ops,
 #endif
 
+	.postclose		= aic_ud_postclose,
 	.ioctls			= aic_ud_ioctls,
 	.num_ioctls		= ARRAY_SIZE(aic_ud_ioctls),
 	.fops			= &aic_ud_driver_fops,
@@ -335,8 +337,12 @@ static int aic_ud_usb_probe(struct usb_interface *interface,
 		return PTR_ERR(ud);
 
 	ret = drm_dev_register(&ud->drm, 0);
-	if (ret)
+	if (ret) {
+		usb_set_intfdata(interface, NULL);
+		drm_kms_helper_poll_fini(&ud->drm);
+		aic_ud_drop_usb(&ud->drm);
 		return ret;
+	}
 
 	DRM_INFO("Init ArtInChip USB Display on minor %d\n",
 		 ud->drm.primary->index);
@@ -354,17 +360,19 @@ static int aic_ud_usb_probe(struct usb_interface *interface,
 
 static void aic_ud_usb_disconnect(struct usb_interface *interface)
 {
-	struct drm_device *dev = usb_get_intfdata(interface);
-	struct aic_ud_dev *ud = NULL;
+	struct aic_ud_dev *ud = usb_get_intfdata(interface);
+	struct drm_device *dev;
 
-	if (!dev)
+	if (!ud)
 		return;
-
-	ud = to_aic_ud(dev);
-	cancel_work_sync(&ud->power_work);
+	usb_set_intfdata(interface, NULL);
+	dev = &ud->drm;
 	drm_kms_helper_poll_fini(dev);
-	aic_ud_drop_usb(dev);
+	/* Block new entrants and drain in-flight commits/ioctls first. */
 	drm_dev_unplug(dev);
+	drm_atomic_helper_shutdown(dev);
+	cancel_work_sync(&ud->power_work);
+	aic_ud_drop_usb(dev);
 }
 
 static const struct usb_device_id id_table[] = {
@@ -388,4 +396,5 @@ MODULE_IMPORT_NS("DMA_BUF");
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
 MODULE_DESCRIPTION("ArtInChip USB display, EX6 Native port filter and submission statistics");
+MODULE_VERSION("0.7.2");
 MODULE_LICENSE("GPL");

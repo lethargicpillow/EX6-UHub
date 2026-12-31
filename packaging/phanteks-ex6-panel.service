@@ -1,0 +1,23 @@
+[Unit]
+Description=Phanteks EX6 LCD10-HD shutdown blanking
+After=local-fs.target systemd-udevd.service phanteks-ex6-drm.service
+Before=systemd-user-sessions.service display-manager.service user@@UID@.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/lib/phanteks-ex6/0.7.2/ex6-monitor shutdown-lcd @PORT@
+TimeoutStopSec=16s
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
