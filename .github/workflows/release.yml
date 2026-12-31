@@ -1,0 +1,41 @@
+name: Publish EX6
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['dist/0.7.2/RELEASE.md']
+
+permissions:
+  contents: write
+
+concurrency: ex6-release
+
+jobs:
+  publish:
+    if: github.repository == 'lethargicpillow/EX6-UHub' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify the two Linux packages
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_EVENT_NAME == push && $version != 0.7.2 ]]; then exit 1; fi
+          cd "dist/$version"
+          test -s RELEASE.md
+          ./assemble.sh
+          sha256sum "EX6-$version-x86_64.AppImage" "ex6-$version-linux-x86_64.tar.gz" | diff -u SHA256SUMS -
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish without replacing an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "dist/$VERSION"
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --latest \
+            --title "EX6-UHub $VERSION" --notes-file RELEASE.md \
+            "EX6-$VERSION-x86_64.AppImage" "ex6-$VERSION-linux-x86_64.tar.gz" SHA256SUMS
